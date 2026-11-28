@@ -107,7 +107,7 @@ registry.before_deploy(w, config)
 # MAGIC
 # MAGIC Deploy the bundle in this Git folder's `subscriptions/` folder with target `<target>` (open
 # MAGIC `subscriptions/databricks.yml`, then deploy from the bundle's deployments panel). It creates the Subscription
-# MAGIC API app and the two hub pipelines, `hl7rt-<target>-hub-edp_shared` and `hl7rt-<target>-hub-edp_shared-deferred`.
+# MAGIC API app and the hub pipeline, `hl7rt-<target>-hub-edp_shared`.
 # MAGIC Then start the app (its page under Compute, Apps), and continue below once it is running.
 
 # COMMAND ----------
@@ -127,14 +127,14 @@ registry.after_deploy(w, config)
 # MAGIC %md
 # MAGIC ## Status
 # MAGIC
-# MAGIC The App, both hub pipelines, and the hubs' heartbeats in the registry: a hub writes one per source every
+# MAGIC The App, the hub pipeline, and the hub's heartbeats in the registry: a hub writes one per source every
 # MAGIC micro-batch, so an old one means a stopped hub, not a quiet table.
 
 # COMMAND ----------
 
 from datetime import datetime, timezone
 
-PIPELINES = [f"hl7rt-{TARGET}-hub-{registry.SHARED_HUB}", f"hl7rt-{TARGET}-hub-{registry.SHARED_HUB}-deferred"]
+PIPELINES = [f"hl7rt-{TARGET}-hub-{registry.SHARED_HUB}"]
 
 
 def pipelines() -> dict:
@@ -175,7 +175,7 @@ if not beats:
 # MAGIC %md
 # MAGIC ## Stop everything
 # MAGIC
-# MAGIC Stops both hub pipelines and the App, so nothing bills while you're away. The registry's Lakebase project
+# MAGIC Stops the hub pipeline and the App, so nothing bills while you're away. The registry's Lakebase project
 # MAGIC suspends by itself after 5 idle minutes. Start them again from the workspace, or redeploy.
 
 # COMMAND ----------

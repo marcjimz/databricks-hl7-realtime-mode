@@ -6,8 +6,10 @@ This folder deploys only the subscription layer:
 - the Subscription API (a Databricks App);
 - the `edp_shared` subscription hub.
 
-It sits over a streaming table you already have, such as an Epic JSON `epic_realtime` table. Nothing from the rest of
-this repo is deployed: no Real-Time Mode pipelines, no generators, no Terraform.
+It sits over a streaming table you already have, such as an Epic JSON `epic_realtime` table. **It creates no
+infrastructure:** no Terraform, no Azure resources. The Event Hubs namespace, the topics, and the Unity Catalog service
+credentials already exist; you only name them. Nothing else from this repo is deployed: no Real-Time Mode pipelines and
+no generators.
 
 Everything runs inside the workspace, from a Git folder of this repo: notebooks, plus the bundle deployed from the Git
 folder's Deployments panel. Your environment's values (host, catalog, tables, credentials, people) live in one
@@ -34,17 +36,31 @@ The API compiles the rule with Databricks and stores it. The hub applies it at i
 Each match lands on the app's own topic, carrying only the fields its rule selects. The contract (API, notification,
 errors) is the same as everywhere else in this repo: [docs/integration.md](../docs/integration.md).
 
-## What gets deployed, and what it costs
+## What runs, and as whom
 
-| Resource | What it is | Cost while running |
+| What | Runs as | Uses |
 |---|---|---|
-| `hl7rt-<target>-hub-edp_shared` | the hub: a continuous serverless pipeline (PREVIEW channel), one flow per source table | about $3.80/h, flat in apps and rules |
-| `hl7rt-<target>-hub-edp_shared-deferred` | the same hub for rules on the `deferred` tier (a longer trigger) | about $3.80/h |
-| the Subscription API App (`subscription_api_app`) | FastAPI, its own service principal; 1 instance is enough for a test | App compute, per instance |
-| a Lakebase project (`registry_project`) | the registry: rules, status, the hub's state | small; it suspends after 5 idle minutes |
-| `<catalog>.sub_<app>` schemas, `<catalog>.<hub_schema>` | each app's views over the table (its granted columns); the hub pipeline's target (no tables) | none |
+| **The Subscription API** (a Databricks App) | the App's own service principal, created with the App | the registry (Lakebase, an App resource), a SQL warehouse to compile rules (an App resource), SELECT on the apps' views (setup grants it) |
+| **The hub** (`hl7rt-<target>-hub-edp_shared`, a serverless pipeline) | whoever deploys the bundle (you, in phase 1) | SELECT on your table; the registry (as its owner); ACCESS on the hub's service credential, to send to the apps' topics |
+| **An app** (a notebook, or the Python or Java example) | its principal: you in phase 1, a service principal later | CAN USE on the App, to call the API; ACCESS on **its own** service credential, to read **its own** topic |
 
-Stop the two pipelines and the App when you're not testing (Step 7). Rules and status stay in the registry.
+- **The caller.** The API knows who's calling from the Apps proxy, which signs every request in with the caller's own
+  Databricks identity. No secrets are involved.
+- **The registry.** An app never touches the registry or the table: the API is the only way in.
+- **Reading.** What an app may read is its ACCESS on its UC service credential. That credential's managed identity has
+  Receiver on that app's topic only.
+
+**Cost while running.**
+
+| Resource | What it is | Cost |
+|---|---|---|
+| the hub pipeline | continuous serverless (PREVIEW channel), one flow per source table | about $3.80/h, flat in apps and rules |
+| the App (`subscription_api_app`) | FastAPI; 1 instance is enough for a test | App compute, per instance |
+| a Lakebase project (`registry_project`) | the registry: rules, status, the hub's state | small; it suspends after 5 idle minutes |
+| `<catalog>.sub_<app>` schemas and `<catalog>.<hub_schema>` | each app's views over the table (its granted columns); the pipeline's target (no tables) | none |
+
+Stop the pipeline and the App when you're not testing (Step 7). Rules and status stay in the registry. Rules run on
+the realtime tier: the deferred tier's pipeline isn't deployed here.
 
 ## Requirements (check these first)
 
@@ -69,21 +85,19 @@ The preflight notebook (Step 1) checks most of them for you.
 - [ ] CAN MANAGE on the SQL warehouse. Adding a warehouse to an App needs it; the App itself gets CAN USE.
 - [ ] ACCESS on the two UC service credentials below: the hub's (to send) and your app's (to read).
 
-**Event Hubs (your Azure admin)**
+**Already in place (nothing to create; you name them in Step 2)**
 
-Notifications go to topics in your existing Event Hubs namespace. Nothing uses keys or connection strings: access is
-Entra ID through Unity Catalog service credentials (Kafka OAUTHBEARER on port 9093).
+Access is Entra ID through Unity Catalog service credentials (Kafka OAUTHBEARER on port 9093), with no keys or
+connection strings.
 
-- [ ] One Event Hub (topic) per subscriber app, e.g. `<catalog>.subscribers.<app>`. One day of retention is enough to
-  start.
-- [ ] An access connector whose managed identity has **Azure Event Hubs Data Sender** on the app topics. This is the
-  hub's. Make it a UC service credential (`eh_service_credential`), with ACCESS for whoever runs the hub (you, in
-  phase 1).
-- [ ] For each app, an access connector with **Azure Event Hubs Data Receiver** on that app's topic only. Make it a UC
-  service credential with ACCESS for that app's principal (you, in phase 1).
+- [ ] An Event Hubs namespace, and one Event Hub (topic) per subscriber app.
+- [ ] The hub's UC service credential (`eh_service_credential`). Its managed identity has **Azure Event Hubs Data
+  Sender** on the app topics, and you have ACCESS on it.
+- [ ] Each app's UC service credential. Its managed identity has **Azure Event Hubs Data Receiver** on that app's topic
+  only, and the app's principal has ACCESS on it.
   For a first test, one credential with both roles on one topic is fine. Split them before more than one app
   subscribes: an app's credential is what keeps it from reading another app's topic.
-- [ ] Network: serverless reaches `<namespace>.servicebus.windows.net:9093`.
+- [ ] Network: serverless reaches `<namespace>.servicebus.windows.net:9093`. The preflight tests it.
 
 ## Step 1. Preflight (read-only)
 
@@ -153,7 +167,7 @@ It's idempotent: run it again whenever you change the target file.
 ## Step 4. Deploy the bundle (from the Git folder)
 
 1. Open `subscriptions/databricks.yml`.
-2. **Deployments** panel → target `<env>` → **Deploy**. This creates the App and the two hub pipelines; the pipelines
+2. **Deployments** panel → target `<env>` → **Deploy**. This creates the App and the hub pipeline; the pipeline
    start on their own.
 3. Start the App: in the Deployments panel, run `subscription_api`, or open the App and click Deploy. Wait until it's
    Running.
@@ -162,7 +176,7 @@ It's idempotent: run it again whenever you change the target file.
 
 In `subscriptions/setup`, run **4. After you deploy the bundle and start the App**. It grants the App's service
 principal its registry role and SELECT on the apps' views, and gives each app's principal CAN USE on the App. Then run
-**Status**: the App should be RUNNING, both pipelines RUNNING, and both hubs beating (heartbeats a few seconds old).
+**Status**: the App and the pipeline should be RUNNING, and the hub beating (heartbeats a few seconds old).
 
 ## Step 6. Subscribe from a notebook, as yourself
 
@@ -185,7 +199,7 @@ tokens with its own audience). Reading the topic uses a token Unity Catalog issu
 ## Is it working?
 
 - **The notebook** prints `READY`, then `notification ...` lines. A rule edit prints `ACTIVE` within seconds.
-- **The hub:** both pipelines RUNNING, with no WARN or ERROR in their event logs.
+- **The hub:** the pipeline RUNNING, with no WARN or ERROR in its event log.
 - **The registry:** `setup` → **Status** shows heartbeats per hub and tier.
 - **Latency:** delivery time is the table's commit delay plus the hub's micro-batch. On our dev, the hub alone measured
   p99 about 2.5 s. Each notification's `source_ts` (the row's `subscription_table_ts`) against the topic's broker
@@ -207,7 +221,7 @@ profile. Its rules, topic, and status carry over. Revoke your own grants by hand
 
 ## Step 7. Stop it
 
-`subscriptions/setup` → **Stop everything** stops both pipelines and the App. Deploying again, or starting the
+`subscriptions/setup` → **Stop everything** stops the pipeline and the App. Deploying again, or starting the
 pipelines and the App, resumes. The hub resumes from its checkpoint, so it never re-sends what it already delivered.
 
 ## Troubleshooting

@@ -14,8 +14,7 @@ bundle:
 
 include:
   - ../resources/apps/subscription_api.yml          # the Subscription API
-  - ../hub/resources/subscription_hub.yml           # edp_shared's realtime hub
-  - ../resources/pipelines/subscription_hub.yml     # edp_shared's deferred hub
+  - ../hub/resources/subscription_hub.yml           # edp_shared, the hub (realtime rules)
   - targets/*.yml                                   # your environments (gitignored)
 
 # The App's and the hubs' code is the platform's src/ (the API, the hub pipeline, hl7rt, the rule checks).
@@ -113,7 +112,8 @@ variables:
     description: Subscription API instances (maximum).
     default: 2
 
-  # The hub (edp_shared: realtime, and every app's deferred rules); the platform's defaults, see the root databricks.yml
+  # The hub (edp_shared, realtime rules; the deferred tier isn't deployed here); the platform's defaults, see the root
+  # databricks.yml
   subscription_hub:
     description: The hub this bundle deploys (src/registry/registry.sql seeds it).
     default: edp_shared

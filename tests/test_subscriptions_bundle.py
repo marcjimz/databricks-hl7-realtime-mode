@@ -15,8 +15,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = ROOT / "subscriptions"
-SHARED = ["resources/apps/subscription_api.yml", "hub/resources/subscription_hub.yml",
-          "resources/pipelines/subscription_hub.yml"]  # fmt: skip
+SHARED = ["resources/apps/subscription_api.yml", "hub/resources/subscription_hub.yml"]  # no deferred tier here
 
 
 def _yaml(path: Path):

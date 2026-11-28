@@ -20,7 +20,7 @@
 #   make subscriptions TARGET=<env>       the subscription layer alone, into a workspace that has its own data, no
 #                                         Terraform (subscriptions/; your environment: subscriptions/targets/<env>.yml):
 #                                         registry, deploy, start the Subscription API, its grants, start the hubs
-#   make subscriptions-stop TARGET=<env>  stop its hub pipelines and its Subscription API
+#   make subscriptions-stop TARGET=<env>  stop its hub pipeline and its Subscription API
 #
 # The subscriber examples run on their own, from the repo root:
 #   uv run python examples/subscribers/python/subscriber.py [--e2e]   (Python; make python-client regenerates its API client)
@@ -177,11 +177,11 @@ subscriptions: guard-subscriptions
 	@$(SUBS_ENV) cd subscriptions && $(BUNDLE) deploy -t $(TARGET)
 	@$(SUBS_ENV) cd subscriptions && $(BUNDLE) run -t $(TARGET) subscription_api >/dev/null && echo "started subscription_api"
 	@$(SUBS_ENV) uv run python infra/registry.py --target $(TARGET) --phase after-deploy
-	@$(SUBS_ENV) cd subscriptions && for p in $(HUBS); do $(BUNDLE) run -t $(TARGET) --no-wait $$p >/dev/null 2>&1 && echo "started $$p" || echo "running $$p"; done
+	@$(SUBS_ENV) cd subscriptions && for p in subscription_hub; do $(BUNDLE) run -t $(TARGET) --no-wait $$p >/dev/null 2>&1 && echo "started $$p" || echo "running $$p"; done
 	@$(SUBS_ENV) cd subscriptions && printf 'subscription API: %s (contract: /docs)\n' "$$($(DBX) apps get $(call subs_resource,apps,subscription_api,name) -t $(TARGET) -o json | python3 -c 'import sys,json;print(json.load(sys.stdin)["url"])')"
 
 subscriptions-stop: guard-subscriptions
-	@$(SUBS_ENV) cd subscriptions && for p in $(HUBS); do $(DBX) pipelines stop $(call subs_resource,pipelines,$$p,id) -t $(TARGET) >/dev/null && echo "stopped $$p"; done
+	@$(SUBS_ENV) cd subscriptions && for p in subscription_hub; do $(DBX) pipelines stop $(call subs_resource,pipelines,$$p,id) -t $(TARGET) >/dev/null && echo "stopped $$p"; done
 	@$(SUBS_ENV) cd subscriptions && $(DBX) apps stop $(call subs_resource,apps,subscription_api,name) -t $(TARGET) >/dev/null 2>&1 && echo "stopped subscription_api" || true
 
 # Environment words are goals too; make them no-ops.
