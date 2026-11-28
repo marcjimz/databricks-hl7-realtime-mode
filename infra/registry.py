@@ -496,6 +496,19 @@ def sql(w, warehouse_id: str, statement: str):
         sys.exit(f"error: {statement[:80]}...: {r.status.error.message if r.status.error else r.status.state}")
 
 
+def grant_credential(w, warehouse_id: str, credential: str, principal: str) -> str | None:
+    """ACCESS on a UC service credential: what the Subscription API issues an app's topic token with, so the app needs
+    none. None, or why it couldn't be granted (only the credential's owner, a manager, or a metastore admin can)."""
+    statement = f"GRANT ACCESS ON SERVICE CREDENTIAL `{credential}` TO `{principal}`"
+    r = w.statement_execution.execute_statement(warehouse_id=warehouse_id, statement=statement, wait_timeout="50s")
+    while r.status.state.value in ("PENDING", "RUNNING"):
+        time.sleep(1)
+        r = w.statement_execution.get_statement(r.statement_id)
+    if r.status.state.value == "SUCCEEDED":
+        return None
+    return (r.status.error.message if r.status.error else r.status.state.value).strip().splitlines()[0]
+
+
 def client(config: Config) -> WorkspaceClient:
     """The workspace, authenticated as you: in a Databricks notebook, the notebook's; for a target, as its bundle does
     (the target's host, and its profile or auth_type when set); for Terraform's path, the Makefile's environment."""
@@ -670,6 +683,13 @@ def after_deploy(w, config: Config):
         if a["principal"] != me.lower():  # you manage the app already: CAN_USE would only add noise to your grant
             w.apps.update_permissions(config.api_app, access_control_list=[can_use(a["principal"])])
         print(f"ok       app {name}: {a['principal']} may call {config.api_app}, which reads {views}")
+        cred = a["eventhubs_credential"]
+        error = grant_credential(w, wid, cred, api_sp)
+        if error:
+            print(f"NEEDS    GRANT ACCESS ON SERVICE CREDENTIAL `{cred}` TO `{api_sp}` (by the credential's owner or a "
+                  f"metastore admin): until then the API can't issue app {name}'s topic token ({error})")  # fmt: skip
+        else:
+            print(f"ok       app {name}: {config.api_app} issues its topic token from {cred} (the app needs no grant)")
 
 
 def bootstrap(config: Config, before: bool = True, after: bool = True, w=None):

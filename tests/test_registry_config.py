@@ -262,3 +262,27 @@ def test_api_access_goes_to_the_service_principal_or_the_user(registry):
     assert (sp.service_principal_name, sp.user_name) == (SP, None)
     assert (user.user_name, user.service_principal_name) == ("you@example.com", None)
     assert sp.permission_level.value == user.permission_level.value == "CAN_USE"
+
+
+class _Statements:
+    """statement_execution as grant_credential uses it: each statement succeeds or fails with `error`."""
+
+    def __init__(self, error=None):
+        self.error, self.ran = error, []
+
+    def execute_statement(self, warehouse_id, statement, wait_timeout):
+        from types import SimpleNamespace as NS
+
+        self.ran.append(statement)
+        state = NS(value="FAILED" if self.error else "SUCCEEDED")
+        return NS(statement_id="s1", status=NS(state=state, error=NS(message=self.error) if self.error else None))
+
+
+def test_the_api_gets_access_on_each_apps_credential_so_apps_need_none(registry):
+    from types import SimpleNamespace as NS
+
+    w = NS(statement_execution=_Statements())
+    assert registry.grant_credential(w, "wh", "sub_app_a_eventhubs", "api-sp-id") is None
+    assert w.statement_execution.ran == ["GRANT ACCESS ON SERVICE CREDENTIAL `sub_app_a_eventhubs` TO `api-sp-id`"]
+    w = NS(statement_execution=_Statements("[PERMISSION_DENIED] User does not have MANAGE on Credential\nmore"))
+    assert registry.grant_credential(w, "wh", "c", "p") == "[PERMISSION_DENIED] User does not have MANAGE on Credential"
