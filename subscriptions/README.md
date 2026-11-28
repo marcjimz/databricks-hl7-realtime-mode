@@ -114,7 +114,7 @@ The **verdict** at the bottom suggests the three values the hub needs from the t
 
 | Value | What the hub uses it for | Typical |
 |---|---|---|
-| `subscription_table_offset` | a stable 64-bit ID per row. Notification IDs derive from it, so a retried batch sends the same IDs and apps can drop repeats | `_metadata.row_id` when the table has row tracking; else an integer ID column |
+| `subscription_table_offset` | a stable 64-bit ID per row. Notification IDs derive from it, so a retried batch, or a row the source replays, sends the same ID and apps drop the repeat | `xxhash64(msg_id)`: a hash of a column that's unique per row, or an integer ID column as is |
 | `subscription_table_partition` | an integer that, with the offset, identifies a row | `0` |
 | `subscription_table_ts` | the row's time, sent as each notification's `source_ts` | `_ingested_at` |
 

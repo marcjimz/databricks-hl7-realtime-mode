@@ -14,12 +14,12 @@ targets:
       # Your Delta streaming tables apps may subscribe to, comma-separated. Each is a source named after its table
       # (epic_realtime here), and apps' rules read FROM it.
       subscription_tables: <catalog>.<schema>.epic_realtime
-      # How the hub identifies a table's rows, as SQL over its columns (or Delta _metadata): a row's partition, its
-      # stable offset, unique within the partition (notification IDs are built from it; _metadata.row_id needs row
-      # tracking on the table), and its source timestamp. Then the most files per micro-batch. preflight.py suggests
-      # all three for your table.
+      # How the hub identifies a table's rows, as SQL over its columns: a row's partition, its stable offset, unique
+      # within the partition (notification IDs are built from it: xxhash64 of a unique column, so a replayed row gets
+      # the same ID), and its source timestamp. Then the most files per micro-batch. preflight.py suggests all three
+      # for your table.
       subscription_table_partition: "0"
-      subscription_table_offset: _metadata.row_id
+      subscription_table_offset: xxhash64(msg_id)
       subscription_table_ts: _ingested_at
       subscription_table_max_files: "100"
 

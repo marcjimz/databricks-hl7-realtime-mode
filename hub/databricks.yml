@@ -106,8 +106,8 @@ variables:
     description: SQL expression over a table source's columns (or Delta _metadata) giving each row's partition, an int.
     default: "0"
   subscription_table_offset:
-    description: SQL expression giving each row's stable 64-bit offset, unique within its partition (notification IDs are built from it). _metadata.row_id needs row tracking on the table.
-    default: _metadata.row_id
+    description: SQL expression giving each row's stable 64-bit offset, unique within its partition (notification IDs are built from it): xxhash64 of a unique column, so a replayed row gets the same ID. Not Delta _metadata (a streaming table read in a pipeline doesn't expose it).
+    default: xxhash64(msg_id)
   subscription_table_ts:
     description: SQL expression giving each row's source timestamp (the notifications' source_ts).
     default: _ingested_at

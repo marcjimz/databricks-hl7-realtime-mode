@@ -347,6 +347,10 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
 - **The Databricks SDK lets `DATABRICKS_*` environment variables override a profile.** The app pins
   `auth_type=oauth-m2m` from a service principal's profile and refuses to run as anything else, unless `identity=user`
   (a person's own profile, unpinned, or a notebook's identity; both languages).
+- **A streaming table read inside a pipeline is a view: it has no Delta `_metadata`.** The preflight's notebook
+  resolved `_metadata.row_id` on our Epic table; the hub pipeline failed on it (`UNRESOLVED_COLUMN`, dev 2026-11-28).
+  A table source's offset is a hash of a column unique per row (`subscription_table_offset`, default
+  `xxhash64(msg_id)`), which also gives a row the source replays the same notification ID.
 - **A notebook's token can't call a Databricks App.** Exchange it at `/oidc/v1/token` (token exchange, `audience` = the
   App's `oauth2_app_client_id`); the Python example does when `DATABRICKS_RUNTIME_VERSION` is set and there's no
   profile (`api.Exchanged`). The exchanged token works for that App only: UC calls keep the notebook's own.

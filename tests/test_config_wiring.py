@@ -137,7 +137,7 @@ def test_every_hub_can_read_delta_tables_instead_of_the_silver_topics():
     assert {var: root[var]["default"] for var in TABLE_KEYS.values()} == {
         "subscription_tables": "",  # the silver topics, as before
         "subscription_table_partition": "0",
-        "subscription_table_offset": "_metadata.row_id",
+        "subscription_table_offset": "xxhash64(msg_id)",
         "subscription_table_ts": "_ingested_at",
         "subscription_table_max_files": "100",
     }

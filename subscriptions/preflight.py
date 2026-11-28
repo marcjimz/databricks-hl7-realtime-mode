@@ -155,9 +155,6 @@ if TABLE_OK:
         FACTS["change_data_feed"] = "changeDataFeed" in features or props.get("delta.enableChangeDataFeed") == "true"
         gb = (DETAIL.get("sizeInBytes") or 0) / 1e9
         record("table", "detail", "INFO", f"{DETAIL.get('numFiles')} files, {gb:.2f} GB, features {sorted(features)}")
-        record("table", "row tracking", "PASS" if FACTS["row_tracking"] else "WARN",
-               "on: _metadata.row_id is a stable row ID" if FACTS["row_tracking"] else
-               "off: the hub needs another stable row ID (see the verdict)")  # fmt: skip
 
 # COMMAND ----------
 
@@ -182,37 +179,6 @@ if TABLE_OK:
                ": the hub reads appends only (skipChangeCommits); changed rows aren't re-notified"))  # fmt: skip
         record("table", "commit cadence", "INFO", f"p50 {pct(gaps, 0.5)} s, p90 {pct(gaps, 0.9)} s between commits; "
                                                   f"p50 {pct(rows, 0.5)} rows per streaming commit")  # fmt: skip
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC Which Delta file and row metadata a **streaming** read resolves. The hub needs a stable integer row ID
-# MAGIC (notification IDs are derived from it, so a retried batch sends the same IDs). This only analyses the query
-# MAGIC (`.schema`); nothing runs.
-
-# COMMAND ----------
-
-META = ["row_id", "row_commit_version", "file_path", "row_index", "file_modification_time"]
-FACTS["metadata"] = {}
-if TABLE_OK:
-    for field in META:
-        found = {}
-        for mode, df in (("batch", lambda: spark.read.table(SOURCE)),
-                         ("stream", lambda: spark.readStream.option("startingVersion", "latest")
-                          .option("skipChangeCommits", "true").table(SOURCE))):  # fmt: skip
-            try:
-                _ = df().select(F.col(f"_metadata.{field}")).schema  # analysis only
-                found[mode] = True
-            except Exception as e:  # noqa: BLE001
-                found[mode] = f"no ({type(e).__name__})"
-        FACTS["metadata"][field] = found
-        record("table", f"_metadata.{field}", "PASS" if found["stream"] is True else "WARN", found)
-    if FACTS["metadata"]["row_id"]["batch"] is True:
-        n = attempt("table", "row_id filled", lambda: spark.read.table(SOURCE).select(
-            F.col("_metadata.row_id").alias("r")).limit(1000).agg(F.count("r"), F.count("*")).collect()[0])  # fmt: skip
-        if n:
-            FACTS["row_id_filled"] = f"{n[0]} of {n[1]} sampled rows"
-            record("table", "row_id filled", "PASS" if n[0] == n[1] and n[1] else "WARN", FACTS["row_id_filled"])
 
 # COMMAND ----------
 
@@ -420,27 +386,23 @@ if FACTS.get("metastore_id"):
 
 # COMMAND ----------
 
-meta = FACTS.get("metadata", {})
-stream_ok = {f for f, v in meta.items() if v.get("stream") is True}
-int_ids = [c for c in ID_COLS if c in FACTS.get("distinct_of_rows", {})
-           and FACTS["distinct_of_rows"][c].split(" of ")[0] == FACTS["distinct_of_rows"][c].split(" of ")[1]
-           and dict(FACTS.get("columns", [])).get(c) in ("int", "bigint")]  # fmt: skip
-if "row_id" in stream_ok and FACTS.get("row_tracking"):
-    offset = "_metadata.row_id"
-elif int_ids:
-    offset = int_ids[0]
-elif {"file_path", "row_index"} <= stream_ok:
-    offset = "xxhash64(_metadata.file_path, _metadata.row_index)"
-else:
-    offset = None
+# The hub's row ID: a column unique per row (in the last hour), hashed unless it's already an integer. Not Delta
+# _metadata: inside a pipeline a streaming table reads as a view, which doesn't expose it. A business key also gives a
+# row the source replays the same notification ID, so apps drop the repeat.
+PREFERRED = ("msg_id", "record_id", "event_id", "msg_control_id")
+unique = [c for c, v in FACTS.get("distinct_of_rows", {}).items() if v.split(" of ")[0] == v.split(" of ")[1]
+          and v.split(" of ")[0] != "0"]  # fmt: skip
+unique.sort(key=lambda c: (PREFERRED.index(c) if c in PREFERRED else len(PREFERRED), c))
+types = dict(FACTS.get("columns", []))
+offset = (unique[0] if types.get(unique[0]) in ("int", "bigint") else f"xxhash64({unique[0]})") if unique else None
 FACTS["suggested"] = {
     "subscription_table_offset": offset,
     "subscription_table_partition": "0",
     "subscription_table_ts": "_ingested_at" if "_ingested_at" in TS_COLS else TS,
 }
 record("verdict", "row ID for the hub", "PASS" if offset else "FAIL",
-       offset or "no stable row ID: enable row tracking (ALTER TABLE ... SET TBLPROPERTIES "
-       "('delta.enableRowTracking' = 'true')) or add an integer ID column")  # fmt: skip
+       offset or "no column is unique per row in the last hour: hash a combination that is, e.g. "
+       "xxhash64(msg_control_id, msg_dt_tm)")  # fmt: skip
 record("verdict", "source timestamp", "PASS" if FACTS["suggested"]["subscription_table_ts"] else "FAIL",
        FACTS["suggested"]["subscription_table_ts"] or "no timestamp column")  # fmt: skip
 for need, ok in (("Lakebase", "lakebase_projects" in FACTS), ("Databricks Apps", "apps" in FACTS),
