@@ -4,6 +4,9 @@ Databricks' compile step (DESCRIBE QUERY on a SQL warehouse) is stubbed with a t
 columns; the identity header is what the Databricks Apps proxy sets (and overwrites if a client forges it).
 """
 
+import time
+from datetime import datetime
+
 import pytest
 
 pytest.importorskip("fastapi")
@@ -235,6 +238,53 @@ def test_the_connection_says_so_when_onboarding_is_unfinished(client, monkeypatc
     monkeypatch.setattr(api, "EVENTHUBS_NAMESPACE", "")
     r = client.get("/api/v1/connection", headers=A)
     assert r.status_code == 503 and r.json()["code"] == "NOT_CONFIGURED"
+
+
+def test_the_api_issues_each_app_a_token_for_its_own_topic_from_its_own_credential(client, monkeypatch):
+    """An app needs no permission on any Unity Catalog credential: the API's service principal holds ACCESS on each
+    app's, and issues a caller the token of its own credential only (whose identity reads only its own topic)."""
+    monkeypatch.setattr(api, "EVENTHUBS_NAMESPACE", "ns1")
+    monkeypatch.setattr(api, "_TOKENS", {})
+    minted = []
+
+    def mint(credential, scope):
+        minted.append((credential, scope))
+        return f"token-of-{credential}", time.time() + 3600
+
+    monkeypatch.setattr(api, "mint_from_credential", mint)
+    a = client.post("/api/v1/connection/token", headers=A)
+    assert a.status_code == 200 and a.json()["token"] == "token-of-sub_app_a_eventhubs"
+    assert datetime.fromisoformat(a.json()["expiresAt"]).timestamp() > time.time() + 3000
+    assert client.post("/api/v1/connection/token", headers=B).json()["token"] == "token-of-sub_app_b_eventhubs"
+    client.post("/api/v1/connection/token", headers=A)  # still fresh: not issued again
+    scope = "https://ns1.servicebus.windows.net/.default"
+    assert minted == [("sub_app_a_eventhubs", scope), ("sub_app_b_eventhubs", scope)]
+    assert client.post("/api/v1/connection/token").status_code == 401
+    r = client.post("/api/v1/connection/token", headers={"X-Forwarded-Email": "not-onboarded"})
+    assert r.status_code == 403 and r.json()["code"] == "APP_NOT_ONBOARDED"
+
+
+def test_a_token_close_to_expiry_is_issued_again(client, monkeypatch):
+    monkeypatch.setattr(api, "EVENTHUBS_NAMESPACE", "ns1")
+    monkeypatch.setattr(api, "_TOKENS", {})
+    expiries = iter([time.time() + 60, time.time() + 3600])  # the first is within the refresh margin
+    monkeypatch.setattr(api, "mint_from_credential", lambda credential, scope: ("t", next(expiries)))
+    client.post("/api/v1/connection/token", headers=A)
+    late = client.post("/api/v1/connection/token", headers=A).json()["expiresAt"]
+    assert datetime.fromisoformat(late).timestamp() > time.time() + 3000
+
+
+def test_a_token_the_api_cant_issue_names_the_grant_it_needs(client, monkeypatch):
+    monkeypatch.setattr(api, "EVENTHUBS_NAMESPACE", "ns1")
+    monkeypatch.setattr(api, "_TOKENS", {})
+
+    def refuse(credential, scope):
+        raise RuntimeError("PERMISSION_DENIED: User does not have ACCESS on Credential")
+
+    monkeypatch.setattr(api, "mint_from_credential", refuse)
+    r = client.post("/api/v1/connection/token", headers=A)
+    assert r.status_code == 503 and r.json()["code"] == "TOKEN_UNAVAILABLE"
+    assert "GRANT ACCESS ON SERVICE CREDENTIAL `sub_app_a_eventhubs`" in r.json()["message"]
 
 
 def test_apps_only_see_and_cancel_their_own(client):

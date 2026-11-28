@@ -8,6 +8,7 @@
                                         exactly these revisions (READY), can't (FAILED), or isn't processing (HUB_STALE)
   POST   /api/v1/validate               the same checks as PUT, applying nothing
   GET    /api/v1/connection             the app's topic, hub, grant, and how to read the topic
+  POST   /api/v1/connection/token       a token to read the app's topic with (no permission on its credential needed)
   GET    /api/v1/health
 
 The same calls whichever hub runs an app's rules (the platform assigns it: edp_shared, or a team's own hub): the
@@ -75,8 +76,8 @@ tells the API who is calling. The service principal must be an onboarded subscri
 2. `GET /api/v1/subscriptions?wait=25`, repeated until `state` is `READY`: the hub is running exactly those revisions.
    `FAILED` and `HUB_STALE` are final answers too. Keep each call short (≤ 25 s): a proxy in between may cut long
    requests.
-3. Read your topic (Kafka protocol on Azure Event Hubs, OAUTHBEARER with a token Unity Catalog issues for your
-   credential: `POST /api/2.1/unity-catalog/temporary-service-credentials` on the workspace).
+3. Read your topic (Kafka protocol on Azure Event Hubs, OAUTHBEARER) with the token `POST /api/v1/connection/token`
+   issues from your credential: you need no permission on the credential. Ask again before it expires.
    Deduplicate on `notificationId`, and act only on the `(subscriptionId, revision)` pairs you registered.
 
 A rule is `SELECT <columns> FROM <source> WHERE <filter>`, with any Databricks SQL built-in in the filter: a source is
@@ -240,6 +241,14 @@ class Health(_Open):
     ok: bool
 
 
+class TopicToken(_Open):
+    """A token to read your topic with, issued by the API from your Unity Catalog service credential: you need no
+    permission on the credential. Ask again before it expires."""
+
+    token: str = Field(description="The Kafka OAUTHBEARER token: an Entra ID access token for `tokenScope`")
+    expiresAt: str = Field(description="When it expires (ISO 8601, UTC); ask for a new one a few minutes before")
+
+
 class Connection(_Open):
     """Everything an app needs to read its notifications, so it configures only its service principal and the API."""
 
@@ -248,9 +257,10 @@ class Connection(_Open):
     bootstrapServers: str = Field(description="Kafka bootstrap servers (SASL_SSL, OAUTHBEARER)",
                                   examples=["<namespace>.servicebus.windows.net:9093"])  # fmt: skip
     credential: str = Field(
-        description="Your Unity Catalog service credential. Mint the Kafka token with it, as your service principal: "
-        "POST <workspace>/api/2.1/unity-catalog/temporary-service-credentials "
-        '{"credential_name": credential, "azure_options": {"resources": [tokenScope]}} -> azure_aad.aad_token',
+        description="Your Unity Catalog service credential. `POST /api/v1/connection/token` issues your Kafka token "
+        "from it, so you need no permission on it. (With ACCESS on it, you may also mint the token yourself: POST "
+        "<workspace>/api/2.1/unity-catalog/temporary-service-credentials "
+        '{"credential_name": credential, "azure_options": {"resources": [tokenScope]}} -> azure_aad.aad_token.)',
         examples=["sub_my_app_eventhubs"],
     )
     tokenScope: str = Field(description="The resource to request the Kafka token for",
@@ -517,6 +527,60 @@ def connection(x_forwarded_email: str | None = _VERIFIED_CALLER):
             "bootstrapServers": f"{EVENTHUBS_NAMESPACE}.servicebus.windows.net:9093", "credential": who["credential"],
             "tokenScope": f"https://{EVENTHUBS_NAMESPACE}.servicebus.windows.net/.default", "hub": who["hub"],
             "sources": sorted(sources), "fields": sorted(fields)}  # fmt: skip
+
+
+# The topic token: the API's service principal has ACCESS on each app's service credential (setup grants it), so an
+# app needs none. A caller gets the token of its own credential only, whose identity reads only its own topic. One
+# token per credential is shared by that app's callers until TOKEN_MARGIN_S before it expires.
+TOKEN_MARGIN_S = 300
+_TOKENS: dict[str, tuple[str, float]] = {}  # credential -> (token, expires at, epoch seconds)
+_TOKENS_LOCK = threading.Lock()
+
+
+def mint_from_credential(credential: str, scope: str) -> tuple[str, float]:
+    """An Entra ID token for `scope` from a Unity Catalog service credential, as this App's service principal."""
+    r = WorkspaceClient().api_client.do(
+        "POST",
+        "/api/2.1/unity-catalog/temporary-service-credentials",
+        body={"credential_name": credential, "azure_options": {"resources": [scope]}},
+    )
+    return r["azure_aad"]["aad_token"], int(r["expiration_time"]) / 1000  # fmt: skip
+
+
+def topic_token(credential: str, scope: str) -> tuple[str, float]:
+    with _TOKENS_LOCK:
+        hit = _TOKENS.get(credential)
+        if hit and hit[1] - time.time() > TOKEN_MARGIN_S:
+            return hit
+        _TOKENS[credential] = mint_from_credential(credential, scope)
+        return _TOKENS[credential]
+
+
+@app.post(
+    "/api/v1/connection/token",
+    operation_id="getTopicToken",
+    tags=["subscriptions"],
+    response_model=TopicToken,
+    responses=_ERRORS | {503: {"model": Error, "description": "The API can't issue this app's token yet"}},
+    summary="A token to read your topic with (Kafka OAUTHBEARER), from your credential: you need no permission on it",
+)
+def get_topic_token(x_forwarded_email: str | None = _VERIFIED_CALLER):
+    from datetime import UTC, datetime
+
+    who = _caller(x_forwarded_email)
+    if not (EVENTHUBS_NAMESPACE and who["credential"] and who["topic"]):
+        raise Refused(503, {"code": "NOT_CONFIGURED", "message": f"{who['name']}'s connection isn't set up yet "
+                            "(the platform runs make registry)"})  # fmt: skip
+    try:
+        token, expires = topic_token(
+            who["credential"], f"https://{EVENTHUBS_NAMESPACE}.servicebus.windows.net/.default"
+        )
+    except Exception as e:  # noqa: BLE001 - Unity Catalog refused: say which grant fixes it
+        raise Refused(503, {"code": "TOKEN_UNAVAILABLE", "message": (
+            f"the Subscription API can't issue {who['name']}'s token: {(str(e).strip().splitlines() or [''])[0]}. "
+            f"The platform grants it: GRANT ACCESS ON SERVICE CREDENTIAL `{who['credential']}` TO "
+            "`<the Subscription API App's service principal>`")}) from None  # fmt: skip
+    return {"token": token, "expiresAt": datetime.fromtimestamp(expires, UTC).isoformat()}
 
 
 @app.post(

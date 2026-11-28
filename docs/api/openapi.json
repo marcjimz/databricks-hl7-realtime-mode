@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "HL7 Subscription API",
-    "description": "\nThe contract any application uses to receive HL7 records it chooses with Databricks SQL. The full guide, with\nexamples: docs/integration.md in the repo.\n\n**Authentication.** Call with `Authorization: Bearer <token>`. The token is your app's Databricks service principal's\nOAuth token (machine-to-machine, from `https://<workspace>/oidc/v1/token`). The Databricks Apps proxy verifies it and\ntells the API who is calling. The service principal must be an onboarded subscriber app.\n\n**The handshake.** An app needs only its service principal and this API's Databricks App name (its URL is\n`GET https://<workspace>/api/2.0/apps/<name>` \u2192 `url`, which your CAN_USE grant allows).\n0. `GET /api/v1/connection`: your topic and how to read it (Kafka bootstrap servers, your Unity Catalog credential, and\n   the token scope to request), the hub that runs your rules, and the sources and columns you're granted.\n1. `PUT /api/v1/subscriptions` with the app's whole set of `{name, sql}`. Databricks compiles every rule in that call.\n   Either all are accepted (each with a `revision` and your `destination` topic), or nothing is applied and each refusal\n   carries Databricks' own error.\n2. `GET /api/v1/subscriptions?wait=25`, repeated until `state` is `READY`: the hub is running exactly those revisions.\n   `FAILED` and `HUB_STALE` are final answers too. Keep each call short (\u2264 25 s): a proxy in between may cut long\n   requests.\n3. Read your topic (Kafka protocol on Azure Event Hubs, OAUTHBEARER with a token Unity Catalog issues for your\n   credential: `POST /api/2.1/unity-catalog/temporary-service-credentials` on the workspace).\n   Deduplicate on `notificationId`, and act only on the `(subscriptionId, revision)` pairs you registered.\n\nA rule is `SELECT <columns> FROM <source> WHERE <filter>`, with any Databricks SQL built-in in the filter: a source is\none of the tables `/connection` lists (`sources`). The same SQL against your views in the SQL editor returns the\nrecords you'll receive.\n\n**Hubs.** A hub is the pipeline that runs rules and delivers matches. The platform assigns each app one: `edp_shared`\n(the default), or a team's own hub, which serves only the apps assigned to it. Every app's `deferred` rules run on\n`edp_shared`'s deferred pipeline. Either way your calls, rules, and topic are the same; `hub` fields say which hub runs\nwhat, and only that hub's verdict and heartbeat count.\n\n**Compatibility.** Version 1 only adds fields: clients must ignore fields they don't know.\n",
+    "description": "\nThe contract any application uses to receive HL7 records it chooses with Databricks SQL. The full guide, with\nexamples: docs/integration.md in the repo.\n\n**Authentication.** Call with `Authorization: Bearer <token>`. The token is your app's Databricks service principal's\nOAuth token (machine-to-machine, from `https://<workspace>/oidc/v1/token`). The Databricks Apps proxy verifies it and\ntells the API who is calling. The service principal must be an onboarded subscriber app.\n\n**The handshake.** An app needs only its service principal and this API's Databricks App name (its URL is\n`GET https://<workspace>/api/2.0/apps/<name>` \u2192 `url`, which your CAN_USE grant allows).\n0. `GET /api/v1/connection`: your topic and how to read it (Kafka bootstrap servers, your Unity Catalog credential, and\n   the token scope to request), the hub that runs your rules, and the sources and columns you're granted.\n1. `PUT /api/v1/subscriptions` with the app's whole set of `{name, sql}`. Databricks compiles every rule in that call.\n   Either all are accepted (each with a `revision` and your `destination` topic), or nothing is applied and each refusal\n   carries Databricks' own error.\n2. `GET /api/v1/subscriptions?wait=25`, repeated until `state` is `READY`: the hub is running exactly those revisions.\n   `FAILED` and `HUB_STALE` are final answers too. Keep each call short (\u2264 25 s): a proxy in between may cut long\n   requests.\n3. Read your topic (Kafka protocol on Azure Event Hubs, OAUTHBEARER) with the token `POST /api/v1/connection/token`\n   issues from your credential: you need no permission on the credential. Ask again before it expires.\n   Deduplicate on `notificationId`, and act only on the `(subscriptionId, revision)` pairs you registered.\n\nA rule is `SELECT <columns> FROM <source> WHERE <filter>`, with any Databricks SQL built-in in the filter: a source is\none of the tables `/connection` lists (`sources`). The same SQL against your views in the SQL editor returns the\nrecords you'll receive.\n\n**Hubs.** A hub is the pipeline that runs rules and delivers matches. The platform assigns each app one: `edp_shared`\n(the default), or a team's own hub, which serves only the apps assigned to it. Every app's `deferred` rules run on\n`edp_shared`'s deferred pipeline. Either way your calls, rules, and topic are the same; `hub` fields say which hub runs\nwhat, and only that hub's verdict and heartbeat count.\n\n**Compatibility.** Version 1 only adds fields: clients must ignore fields they don't know.\n",
     "version": "1"
   },
   "paths": {
@@ -67,6 +67,67 @@
           },
           "503": {
             "description": "The platform hasn't finished onboarding this app",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/connection/token": {
+      "post": {
+        "tags": [
+          "subscriptions"
+        ],
+        "summary": "A token to read your topic with (Kafka OAUTHBEARER), from your credential: you need no permission on it",
+        "operationId": "getTopicToken",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopicToken"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No verified caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an onboarded subscriber app (APP_NOT_ONBOARDED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The API can't issue this app's token yet",
             "content": {
               "application/json": {
                 "schema": {
@@ -576,7 +637,7 @@
           "credential": {
             "type": "string",
             "title": "Credential",
-            "description": "Your Unity Catalog service credential. Mint the Kafka token with it, as your service principal: POST <workspace>/api/2.1/unity-catalog/temporary-service-credentials {\"credential_name\": credential, \"azure_options\": {\"resources\": [tokenScope]}} -> azure_aad.aad_token",
+            "description": "Your Unity Catalog service credential. `POST /api/v1/connection/token` issues your Kafka token from it, so you need no permission on it. (With ACCESS on it, you may also mint the token yourself: POST <workspace>/api/2.1/unity-catalog/temporary-service-credentials {\"credential_name\": credential, \"azure_options\": {\"resources\": [tokenScope]}} -> azure_aad.aad_token.)",
             "examples": [
               "sub_my_app_eventhubs"
             ]
@@ -1072,6 +1133,27 @@
           "state"
         ],
         "title": "Subscription"
+      },
+      "TopicToken": {
+        "properties": {
+          "token": {
+            "type": "string",
+            "title": "Token",
+            "description": "The Kafka OAUTHBEARER token: an Entra ID access token for `tokenScope`"
+          },
+          "expiresAt": {
+            "type": "string",
+            "title": "Expiresat",
+            "description": "When it expires (ISO 8601, UTC); ask for a new one a few minutes before"
+          }
+        },
+        "type": "object",
+        "required": [
+          "token",
+          "expiresAt"
+        ],
+        "title": "TopicToken",
+        "description": "A token to read your topic with, issued by the API from your Unity Catalog service credential: you need no\npermission on the credential. Ask again before it expires."
       },
       "ValidateResult": {
         "properties": {
