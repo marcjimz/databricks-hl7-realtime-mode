@@ -359,9 +359,13 @@ class Registry:
                         "WHERE app_role = :r", t=topic, c=credential, r=role)  # fmt: skip
             return
         self.db.run("BEGIN")
-        self.db.run(f'SET LOCAL ROLE "{role}"')
-        self.db.run("SELECT subscription_api.set_destination(:t, :c)", t=topic, c=credential)
-        self.db.run("COMMIT")
+        try:
+            self.db.run(f'SET LOCAL ROLE "{role}"')
+            self.db.run("SELECT subscription_api.set_destination(:t, :c)", t=topic, c=credential)
+            self.db.run("COMMIT")
+        except Exception:
+            self.db.run("ROLLBACK")
+            raise
 
     def put(self, role: str, rules: dict):
         """Register or revise rules as the app (named notation: subscribe keeps its defaults for the rest)."""
@@ -661,7 +665,8 @@ def provision(a):
         started = time.monotonic()
         for x in apps:
             reg.register(x["principal"], a.quota)
-            reg.destination(x["role"], x["topic"], None, x["shared"])
+            # virtual apps never read their topic: the platform's credential stands in (set_destination needs one)
+            reg.destination(x["role"], x["topic"], env["credential"], x["shared"])
         print(f"registered  {len(apps)} virtual apps in {time.monotonic() - started:.0f} s")
         started, n = time.monotonic(), 0
         for x in apps:
