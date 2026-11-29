@@ -15,14 +15,27 @@ own Event Hubs topic within seconds. Unity Catalog decides who may subscribe: th
 ## Pre-requisites
 
 Azure
-- An Event Hubs namespace for subscribers, separate from ingest. One topic (event hub) per app.
-- An **access connector** with *Azure Event Hubs Data Sender* on that namespace — the hub writes with it.
-- Per app: an access connector with *Azure Event Hubs Data Receiver* on the app's topic only.
+- An Event Hubs namespace for subscribers, separate from ingest
+  - one topic (event hub) per app
+- An **access connector** (managed identity) for the hub
+  - *Azure Event Hubs Data Sender* on that namespace
+- An access connector per app
+  - *Azure Event Hubs Data Receiver* on the app's topic only
 
 Databricks (serverless compute, Lakebase, and Databricks Apps enabled)
-- **UC service credentials** wrapping those connectors: the hub's (`ACCESS` to the deployer), one per app (`ACCESS` to its SP). No keys anywhere.
-- Group **`hl7-subscribers`**: `SELECT` on the source table (+ `USE CATALOG`, `USE SCHEMA`), `CAN USE` on a serverless SQL warehouse, the `databricks-sql-access` entitlement. Each app's SP joins it.
-- The deployer: `USE CATALOG` + `CREATE SCHEMA` on the catalog, `SELECT` on the source, `ACCESS` on the hub's credential, `CAN MANAGE` on the warehouse, may create a Lakebase project and an App.
+- **UC service credentials** wrapping those connectors — no keys anywhere
+  - the hub's: `ACCESS` to the deployer
+  - each app's: `ACCESS` to the app's service principal
+- Group **`hl7-subscribers`**; each app's service principal joins it
+  - `SELECT` on the source table, `USE CATALOG`, `USE SCHEMA`
+  - `CAN USE` on a serverless SQL warehouse
+  - the `databricks-sql-access` entitlement
+- The deployer
+  - `USE CATALOG` and `CREATE SCHEMA` on the catalog
+  - `SELECT` on the source
+  - `ACCESS` on the hub's credential
+  - `CAN MANAGE` on the warehouse
+  - may create a Lakebase project and a Databricks App
 
 `make preflight` checks these, read-only; `make deploy` prints the `GRANT`s for the group as copy-paste SQL.
 
@@ -34,9 +47,11 @@ Copy the `example` target in [`databricks.yml`](databricks.yml), name it, fill i
 |---|---|
 | `workspace.host` | the workspace URL |
 | `catalog` | catalog for the hub's working schema |
-| `subscription_tables` | the streaming table, `<catalog>.<schema>.<table>` (comma list for several) — or `silver` for Kafka topics, with the `hl7_silver_*_topic` names |
+| `subscription_tables` | the streaming table, `<catalog>.<schema>.<table>` (comma list for several) |
+| | or `silver` for Kafka topics, with the `hl7_silver_*_topic` names |
 | `subscription_table_offset`, `subscription_table_ts` | row ID and timestamp (the preflight suggests them; table source only) |
-| `eh_namespace`, `eh_service_credential` | the subscribers' namespace; the hub's UC service credential |
+| `eh_namespace` | the subscribers' namespace |
+| `eh_service_credential` | the hub's UC service credential |
 | `warehouse` | serverless SQL warehouse, by name |
 | `registry_owner_role` | your Lakebase role ID (`databricks postgres list-roles projects/<project>/branches/production`) |
 | `registry_project`, `subscription_api_app`, `hub_schema` | names; unique per target |
@@ -51,21 +66,34 @@ make deploy    TARGET=<name>   # afterwards: validate, deploy, init, start
 make stop      TARGET=<name>   # stop the hubs and the App
 ```
 
-- Identity: the CLI's default profile, or `PROFILE=<name>`.
-- A team's own hub: the same bundle, its own target. To run as a service principal, deploy as it (`PROFILE=`) and pin `run_as`.
+- Identity: the CLI's default profile, or `PROFILE=<name>`
+- A team's own hub: the same bundle, its own target
+  - to run as a service principal: deploy as it (`PROFILE=`) and pin `run_as`
 
 ## Run the example
 
-- Python: `uv run python examples/subscribers/python/subscriber.py --e2e` (26 live checks); without `--e2e` it prints matches.
+- Python: `uv run python examples/subscribers/python/subscriber.py --e2e`
+  - 26 live checks; without `--e2e` it prints matches
 - Java: `mvn -q -f examples/subscribers/java/pom.xml package && java -jar examples/subscribers/java/target/hl7-subscriber.jar --e2e`
-- Settings for both: the SP's profile, `api.app`, `destination.topic`, `destination.credential` ([python](examples/subscribers/python), [java](examples/subscribers/java)).
-- Notebook, as yourself: `examples/subscribers/python/notebook` on serverless — `api_app`, `destination_topic`, `destination_credential`, `source`; edit `RULES`; Run all.
-- Any language: the App's `/docs` page, or [docs/integration.md](docs/integration.md).
+- Settings for both ([python](examples/subscribers/python), [java](examples/subscribers/java))
+  - the service principal's profile
+  - `api.app`, `destination.topic`, `destination.credential`
+- Notebook, as yourself: `examples/subscribers/python/notebook` on serverless
+  - widgets `api_app`, `destination_topic`, `destination_credential`, `source`
+  - edit `RULES`, Run all
+- Any language: the App's `/docs` page, or [docs/integration.md](docs/integration.md)
 
 ## Operate
 
-- Change rules with another `PUT`; unchanged rules keep their revision. Remove an app: take it out of the group.
-- Quotas: 200 enabled rules per app, 2,000 per hub.
-- One app can't disturb another: a failing rule fails alone; a dead or slow topic parks only its app; edit storms don't slow the others; 0 duplicates.
-- Measured (44 apps, 1,642 rules, an Epic streaming table): p99 8–9 s table → topic, ~6 s of it the table's own commit cadence; 2.5 s over topics.
-- More: [docs/isolation.md](docs/isolation.md) (guarantees, harness, numbers), [docs/demo.md](docs/demo.md) (the HL7 demo on the dev sandbox), [AGENTS.md](AGENTS.md) (rules for changing the repo).
+- Change rules with another `PUT`; unchanged rules keep their revision
+- Remove an app: take it out of the group
+- Quotas: 200 enabled rules per app, 2,000 per hub
+- One app can't disturb another
+  - a failing rule fails alone
+  - a dead or slow topic parks only its app
+  - edit storms don't slow the others
+  - 0 duplicates
+- Measured (44 apps, 1,642 rules, an Epic streaming table)
+  - p99 8–9 s table → topic, ~6 s of it the table's own commit cadence
+  - p99 2.5 s over topics
+- More: [docs/isolation.md](docs/isolation.md) (guarantees, harness, numbers), [docs/demo.md](docs/demo.md) (the HL7 demo on the dev sandbox), [AGENTS.md](AGENTS.md) (rules for changing the repo)
