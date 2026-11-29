@@ -387,6 +387,10 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
   resolved `_metadata.row_id` on our Epic table; the hub pipeline failed on it (`UNRESOLVED_COLUMN`, dev 2026-11-28).
   A table source's offset is a hash of a column unique per row (`subscription_table_offset`, default
   `xxhash64(msg_id)`), which also gives a row the source replays the same notification ID.
+- **A Databricks App refuses an env var with an empty `value`** ("Must specify environment variable source using either
+  `value` or `valueFrom`", seen when the root bundle redeployed the App with `HL7_SOURCE_TABLES=""`). A setting whose
+  natural default is empty gets a word instead: `subscription_tables` defaults to `silver`, which `rules.source_tables`
+  reads as "no tables" (both the hub and the API go through it).
 - **A notebook's token can't call a Databricks App.** Exchange it at `/oidc/v1/token` (token exchange, `audience` = the
   App's `oauth2_app_client_id`); the Python example does when `DATABRICKS_RUNTIME_VERSION` is set and there's no
   profile (`api.Exchanged`). The exchanged token works for that App only: UC calls keep the notebook's own.
