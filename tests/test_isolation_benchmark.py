@@ -92,15 +92,15 @@ def test_the_expected_rate_scales_with_apps_rules_and_census():
     assert iso.expected_rate(40, 40, 10, 50) == 2 * iso.expected_rate(40, 40, 5, 50)
 
 
-def test_the_app_list_shares_the_two_topics_and_gives_the_special_apps_their_own():
-    env = {"topics": ["cat.subscribers.app-a", "cat.subscribers.app-b"]}
-    apps = iso.app_list(4, env)
+def test_every_virtual_app_has_its_own_topic_as_a_real_app_does():
+    """Two shared topics confounded the verdict: a 2 s Event Hubs stall on one parked every app on it (dev,
+    2026-11-29)."""
+    apps = iso.app_list(4)
     names = [a["name"] for a in apps]
     assert names == ["iso-h00", "iso-h01", "iso-h02", "iso-h03", iso.BAD, iso.BROKEN, iso.SLOW, iso.CHURN]
-    assert [a["topic"] for a in apps[:4]] == ["cat.subscribers.app-a", "cat.subscribers.app-b"] * 2
+    assert [a["topic"] for a in apps] == [f"perf-{n}" for n in names] and not any(a["shared"] for a in apps)
     by = {a["name"]: a for a in apps}
     assert by[iso.BROKEN]["topic"] == iso.BROKEN_HUB and by[iso.SLOW]["topic"] == iso.SLOW_HUB
-    assert not by[iso.BROKEN]["shared"] and by[iso.BAD]["shared"] and by[iso.CHURN]["shared"]
     assert all(a["role"] == iso.app_role(a["principal"]) and a["principal"] == f"perf-{a['name']}" for a in apps)
     assert len({a["index"] for a in apps}) == len(apps)  # distinct censuses per app
 
@@ -265,7 +265,7 @@ def test_a_baseline_without_healthy_deliveries_cannot_pass_the_latency_bar():
 # -- the command line -------------------------------------------------------------------------------------------------
 def test_the_command_line_has_every_step_with_the_documented_defaults():
     p = iso.parser()
-    a = p.parse_args(["provision", "--table", TABLE, "--topics", "a,b"])
+    a = p.parse_args(["provision", "--table", TABLE])
     assert (a.command, a.apps, a.rules, a.census, a.quota, a.yes) == ("provision", 40, 40, 5, 200, False)
     a = p.parse_args(["run", "churn+dead-topic", "--yes", "--pre", "5"])
     assert (a.scenario, a.pre, a.injection, a.recovery, a.edits_per_minute, a.slow_sleep, a.yes) == (
@@ -287,18 +287,14 @@ def test_the_command_line_has_every_step_with_the_documented_defaults():
 
 def test_the_environment_comes_from_flags_or_the_saved_file_and_names_the_source(tmp_path, monkeypatch):
     monkeypatch.setattr(iso, "ENV", tmp_path / "env.json")
-    a = iso.parser().parse_args(["preflight", "--table", TABLE, "--warehouse", "wh", "--topics", "a, b",
+    a = iso.parser().parse_args(["preflight", "--table", TABLE, "--warehouse", "wh",
                                  "--namespace", "ns", "--resource-group", "rg", "--credential", "cred",
                                  "--project", "hl7-subscriptions"])  # fmt: skip
     env = iso.load_env(a)
-    assert env["topics"] == ["a", "b"] and env["source"] == SOURCE
+    assert env["source"] == SOURCE and "topics" not in iso.ENV_FLAGS
     iso.save(iso.ENV, {k: env[k] for k in iso.ENV_FLAGS})
     again = iso.load_env(iso.parser().parse_args(["verdict", "baseline", "--warehouse", "other"]))
-    assert again["warehouse"] == "other" and again["table"] == TABLE and again["topics"] == ["a", "b"]
+    assert again["warehouse"] == "other" and again["table"] == TABLE
     iso.ENV.unlink()
     with pytest.raises(SystemExit, match="missing --table"):
         iso.load_env(iso.parser().parse_args(["teardown"]))
-    with pytest.raises(SystemExit, match="two existing dev topics"):
-        iso.load_env(iso.parser().parse_args(["teardown", "--table", TABLE, "--warehouse", "w", "--topics", "one",
-                                              "--namespace", "n", "--resource-group", "r", "--credential", "c",
-                                              "--project", "p"]))  # fmt: skip

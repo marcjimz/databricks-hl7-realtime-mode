@@ -70,9 +70,9 @@ Prerequisites:
 export DATABRICKS_HOST=$(terraform -chdir=infra/azure output -raw workspace_url) DATABRICKS_AUTH_TYPE=azure-cli
 H="uv run python examples/benchmarks/isolation.py"
 
-$H preflight --table <catalog>.<schema>.<table> --warehouse <name> --topics <topic-a>,<topic-b> \
+$H preflight --table <catalog>.<schema>.<table> --warehouse <name> \
              --namespace <ns> --resource-group <rg> --credential <the hub's UC service credential>
-$H hubs create --yes            # perf-iso-broken, perf-iso-slow
+$H hubs create --yes            # one Event Hub per virtual app, perf-<name> (no cost at Premium)
 $H provision                    # 40 apps x 40 rules, the special apps; wait for ACTIVE (status is printed)
 for s in baseline bad-rule dead-topic slow-consumer churn churn+dead-topic; do
   caffeinate -i $H run $s --yes --consumer-credential <credential>     # ~30 min each; results/<scenario>.json
@@ -87,5 +87,5 @@ Notes:
   older. The `steady` figures leave out the 3 s after each opening, and the verdict judges those; every notification is
   reported too.
 - **Destructive steps prompt** (creating or deleting a hub, teardown) unless `--yes`.
-- **A shared topic is seeded by the owner.** `set_destination` refuses a topic another app holds; the healthy apps share
-  the two dev topics on purpose, as the platform may arrange.
+- **Every virtual app has its own Event Hub**, as a real app does: two shared topics made a 2 s Event Hubs stall on one
+  topic look like the scenario's doing (every app on it parked, dev 2026-11-29).

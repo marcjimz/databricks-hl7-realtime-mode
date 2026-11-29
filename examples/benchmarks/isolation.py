@@ -2,7 +2,7 @@
 Run from the repo root as the deployer (the registry owner), with the hub, the Subscription API, and the Epic feed up:
 
     H="uv run python examples/benchmarks/isolation.py"
-    $H preflight --table <catalog>.<schema>.<table> --warehouse <name> --topics <topic-a>,<topic-b> \\
+    $H preflight --table <catalog>.<schema>.<table> --warehouse <name> \
                  --namespace <ns> --resource-group <rg> --credential <the hub's UC service credential>
     $H hubs create [--yes]            # the two throwaway Event Hubs perf-iso-broken and perf-iso-slow (free at Premium)
     $H provision [--apps 40 --rules 40 --census 5]
@@ -26,11 +26,11 @@ table; the verdict holds the injection window to the scenario's own pre window):
 
 The load: `--apps` healthy virtual apps (iso-h00, ...) with `--rules` rules each over the Epic table source, every rule
 a census of `--census` patients from the generator's MRN00001-MRN00500 population and a message-type filter, one in ten
-an expression rule; the healthy apps share the two existing dev topics (`--topics`). The special apps are iso-bad
+an expression rule; every app has its own Event Hub, perf-<name>, as real apps do). The special apps are iso-bad
 (shares topic A), iso-broken (perf-iso-broken), iso-slow (perf-iso-slow), and iso-churn (topic B). Apps are seeded as
 the registry owner through the registry's own functions (subscription_api.register, then as the app's role
 set_destination and subscribe: the real trigger, RLS, quota, and cap; the warehouse compile is skipped, the API path
-is the e2e's job), so no service principal is created. A shared topic is seeded by the owner directly: set_destination
+is the e2e's job), so no service principal is created. Each app's destination goes through set_destination
 refuses a topic another app holds (DESTINATION_TAKEN); the platform may share one.
 
 Measures, as the owner, per window: healthy delivery p50/p99/max from `read_kafka` on the healthy topics (the broker
@@ -615,7 +615,7 @@ class Churn(threading.Thread):
 
 
 # -- the commands ------------------------------------------------------------------------------------------------------
-ENV_FLAGS = ("table", "warehouse", "topics", "namespace", "resource_group", "credential", "project")
+ENV_FLAGS = ("table", "warehouse", "namespace", "resource_group", "credential", "project")
 
 
 def load_env(a) -> dict:
@@ -623,13 +623,9 @@ def load_env(a) -> dict:
     for k in ENV_FLAGS:
         if getattr(a, k, None):
             env[k] = getattr(a, k)
-    if isinstance(env.get("topics"), str):
-        env["topics"] = [t.strip() for t in env["topics"].split(",") if t.strip()]
     missing = [k for k in ENV_FLAGS if not env.get(k)]
     if missing:
         sys.exit(f"error: missing --{' --'.join(m.replace('_', '-') for m in missing)} (or results/env.json)")
-    if len(env["topics"]) != 2:
-        sys.exit("error: --topics names the two existing dev topics the healthy apps share, comma-separated")
     env["source"] = env["table"].split(".")[-1].lower()
     return env
 
@@ -640,15 +636,15 @@ def save(path: Path, data: dict):
     print(f"wrote       {path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}")
 
 
-def app_list(n_apps: int, env: dict) -> list[dict]:
-    """Every virtual app: name, principal, role, topic (its own, or the shared one), whether the topic is shared."""
-    a, b = env["topics"]
-    apps = [{"name": HEALTHY.format(i), "topic": a if i % 2 == 0 else b, "shared": True, "index": i}
-            for i in range(n_apps)]  # fmt: skip
-    apps += [{"name": BAD, "topic": a, "shared": True, "index": n_apps},
-             {"name": BROKEN, "topic": BROKEN_HUB, "shared": False, "index": n_apps + 1},
-             {"name": SLOW, "topic": SLOW_HUB, "shared": False, "index": n_apps + 2},
-             {"name": CHURN, "topic": b, "shared": True, "index": n_apps + 3}]  # fmt: skip
+def app_list(n_apps: int, env: dict | None = None) -> list[dict]:
+    """Every virtual app: name, principal, role, and its own topic (perf-<name>), as each real app has its own. Sharing
+    two topics among the healthy apps was cheaper but confounded the verdict: a 2 s Event Hubs stall on one topic
+    parked every app on it, which looked like the scenario's doing (dev, 2026-11-29)."""
+    apps = [{"name": HEALTHY.format(i), "index": i} for i in range(n_apps)]
+    apps += [{"name": BAD, "index": n_apps}, {"name": BROKEN, "index": n_apps + 1}, {"name": SLOW, "index": n_apps + 2},
+             {"name": CHURN, "index": n_apps + 3}]  # fmt: skip
+    for x in apps:
+        x["topic"], x["shared"] = f"perf-{x['name']}", False
     for x in apps:
         x["principal"] = f"perf-{x['name']}"  # a virtual principal: no service principal exists for it
         x["role"] = app_role(x["principal"])
@@ -672,7 +668,7 @@ def preflight(a):
         print(f"{'ok' if int(repeats) == 0 else 'FAIL':<11} {a.offset_column} unique over the last hour of "
               f"{env['table']}: {repeats} repeats in {rows} rows")  # fmt: skip
         az = Az(env, True)
-        for hub in [*env["topics"], BROKEN_HUB, SLOW_HUB]:
+        for hub in [x["topic"] for x in app_list(a.apps if getattr(a, "apps", None) else 40)]:
             print(f"info        hub {hub}: {az.partitions(hub) or 'missing'} partitions")
         print(f"info        expected healthy load at 50 events/s: ~{expected_rate(a.apps, a.rules, a.census, 50):.0f} "
               f"notifications/s over {a.apps} apps x {a.rules} rules")  # fmt: skip
@@ -715,7 +711,8 @@ def provisioned() -> dict:
 def measure(env: dict, reg: Registry, wh: Warehouse, frm: datetime, to: datetime) -> dict:
     out = {"window": {"from": iso(frm), "to": iso(to)}, **reg.measure(frm, to)}
     exclude = [(parse_iso(t), parse_iso(t) + timedelta(seconds=EXCLUDE_AFTER_OPEN_S)) for t in out["openings"]]
-    out["healthy"] = wh.delivery(env, env["topics"], frm, to, exclude) or {}
+    healthy = [x["topic"] for x in provisioned()["apps"] if x["name"].startswith(HEALTHY[: HEALTHY.index("{")])]
+    out["healthy"] = wh.delivery(env, healthy, frm, to, exclude) or {}
     out["broken"] = wh.delivery(env, [BROKEN_HUB], frm, to, [])
     out["caveat"] = ("source_ts is the table's _ingested_at (the ingesting pipeline's clock): compare windows with "
                      "each other, not with absolute silver-path latencies")  # fmt: skip
@@ -823,16 +820,17 @@ def teardown(a):
     finally:
         reg.close()
     az = Az(env, True)
-    az.delete(BROKEN_HUB)
-    az.delete(SLOW_HUB)
+    for x in prov["apps"]:
+        az.delete(x["topic"])
     (RESULTS / "provision.json").unlink()
 
 
 def hubs(a):
+    """Every virtual app's Event Hub (2 partitions each; Premium bills per PU, so they cost nothing extra)."""
     env = load_env(a)
     az = Az(env, a.yes)
-    for hub in (BROKEN_HUB, SLOW_HUB):
-        az.create(hub) if a.action == "create" else az.delete(hub)
+    for x in app_list(a.apps):
+        az.create(x["topic"]) if a.action == "create" else az.delete(x["topic"])
 
 
 def parser() -> argparse.ArgumentParser:
@@ -840,7 +838,6 @@ def parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--table", help="the Epic Delta table rules subscribe to (<catalog>.<schema>.<table>)")
     common.add_argument("--warehouse", help="SQL warehouse name, for read_kafka and the table checks")
-    common.add_argument("--topics", help="the two existing dev topics the healthy apps share, comma-separated")
     common.add_argument("--namespace", help="Event Hubs namespace name")
     common.add_argument("--resource-group", dest="resource_group", help="its Azure resource group")
     common.add_argument("--credential", help="the hub's UC service credential (Sender; read_kafka reads with it)")
@@ -853,8 +850,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--census", type=int, default=5)
     s.add_argument("--offset-column", dest="offset_column", default="msg_id")
     s.set_defaults(fn=preflight)
-    s = sub.add_parser("hubs", parents=[common], help="create or delete the two throwaway Event Hubs")
+    s = sub.add_parser("hubs", parents=[common], help="create or delete the virtual apps' Event Hubs")
     s.add_argument("action", choices=["create", "delete"])
+    s.add_argument("--apps", type=int, default=40, help="healthy apps (one hub each)")
     s.set_defaults(fn=hubs)
     s = sub.add_parser("provision", parents=[common], help="seed the virtual apps and their rules")
     s.add_argument("--apps", type=int, default=40, help="healthy apps")
