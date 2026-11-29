@@ -24,7 +24,7 @@ LAKEHOUSE PATH (SDP micro-batch, off the hot path)
   App; the rules live in a Lakebase registry), a micro-batch subscription hub delivers matches to each app's own topic,
   and the same example client in Python and Java (`examples/subscribers/`) shows the client side. Two ways to run an
   app's rules, same rules and API: the platform's shared hub `edp_shared` (default), or a team's own hub deployed from
-  the `hub/` bundle. See "Subscription rules" and docs/subscriptions.md.
+  the `hub/` bundle. See "Subscription rules", docs/integration.md, and subscriptions/README.md.
 - **The subscription layer also deploys on its own** (`subscriptions/`), over a streaming table a workspace already has
   (an Epic JSON table, say): the registry, the API, and `edp_shared` reading that Delta table, with no Terraform and
   nothing else from this repo, driven from notebooks in a Git folder. See subscriptions/README.md.
@@ -55,7 +55,7 @@ LAKEHOUSE PATH (SDP micro-batch, off the hot path)
 6. **Measure before claiming.** Performance "improvements" must be benchmarked against the original.
    Phase 1's first "improved" silver was 2.4× *slower* until measured and fixed.
 7. **Honesty in reporting.** Report p99 *and* max, say what wasn't verified, and correct earlier
-   conclusions in `docs/latency.md` when evidence changes them.
+   conclusions in the latency notes (`docs/private/latency.md`, local) when evidence changes them.
 
 ## Repo layout
 
@@ -86,9 +86,9 @@ examples/             clients and benchmarks, not part of the platform:
                       unit-tested by `make test`, not in the wheel or bundle sync); subscribers/apps/ (their settings,
                       written by `make registry`, gitignored); benchmarks/ (the patient-list scale benchmark)
 tests/                pytest with local Spark (.venv via uv); test_registry.py uses a throwaway local PostgreSQL
-docs/                 integration.md + api/openapi.json (the contract), latency, subscriptions, SCALABILITY test plan,
-                      Epic JSON, examples/criteria.md (existing criteria as rules), story.html (interactive deck),
-                      diagrams/ (.drawio + PNG)
+docs/                 integration.md + api/openapi.json (the contract), examples/criteria.md (existing criteria as
+                      rules), diagrams/ (.drawio + PNG). private/ (gitignored): the working notes (latency history,
+                      scalability plan and benchmarks, the long subscriptions write-up, Power BI, Epic JSON, the deck)
 ```
 
 - Put logic in `src/hl7rt` as functions of DataFrames, so it's testable without a cluster. Keep
@@ -118,7 +118,7 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
     updated. `uc.sh` records the connector's principal ID (Terraform output `access_connector_principal_id`) in each
     credential's comment and updates on a mismatch.
 
-## Real-Time Mode rules (GA on SDP; see docs/latency.md)
+## Real-Time Mode rules (GA on SDP; measurements in the local notes, docs/private/latency.md)
 
 - **Use the shared wiring:** every RTM hop uses `hl7rt.rtm` (`read_topic`, `sink_options`, `flow_conf`). Don't hand-roll
   Kafka options per pipeline. `tests/test_rtm_resources.py` enforces continuous, serverless, no cluster spec, the GA
@@ -137,7 +137,7 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
     (`rtm_max_partitions`).
   - Several RTM flows per pipeline without slot contention, and adaptive source partitioning, exist only on the
     `PREVIEW` channel (Beta). Don't use them until they're GA.
-- **Classic compute (phases 0–5; latency history linked from docs/latency.md)** needed fixed workers, Photon off, and
+- **Classic compute (phases 0–5; latency history in the local notes)** needed fixed workers, Photon off, and
   slots ≥ tasks across all stages plus ~20% headroom. With exactly as many slots as tasks, the epoch handoff failed with
   `CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT`. It doesn't apply on serverless.
 - **Never use bundle `mode: development`** for RTM targets: it turns `continuous` off.
@@ -178,7 +178,7 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
     had no Lakebase Autoscaling ("Lakebase Autoscaling is not enabled in this region") while older ones did, so the
     repo moved to eastus2. Check the features you need on a fresh workspace before committing to a region.
 
-## Subscription rules (see docs/subscriptions.md)
+## Subscription rules (see docs/integration.md and subscriptions/README.md)
 
 - **Identifiers are case-insensitive, as in Databricks.** `rules.parse` normalizes them to lowercase, or the hub's
   case-sensitive grant check would fail a rule Databricks accepted.
@@ -319,7 +319,7 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
 - **The hub runs at most 2,000 enabled rules per hub and tier** (`hubs.max_enabled_rules`; the trigger serializes the
   count with an advisory lock per (hub, tier), a tier change counts as a new rule for its target, and an upsert of an
   already-enabled name isn't a new rule). The 50-app benchmark measured one pipeline at 50 apps and 2,000 rules: delivery p99 2.9 s
-  steady, 6.5 s under churn (docs/SCALABILITY.md). Keep it fast with these rules:
+  steady, 6.5 s under churn (the benchmark notes, local). Keep it fast with these rules:
   - **Place rules when they change, never per batch, and only what changed.** The registry client reads only the
     subscriptions whose generation moved, and each new revision is placed alone (`PLACED` from then on; `ACTIVE` once a
     batch decided with it). `hub_progress` records each batch's phases (collect, match, bind, deliver, status): read
@@ -332,7 +332,7 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
     `=`/`IN` (IDs, then `*_cd`, then points of care, then the rest: never the first clause by default, which is usually
     a low-selectivity `msg_type`). A record is delivered for the first group that holds (one notification per record and
     rule). In Spark, a cross join of records and rules was 10× slower than an index, and a broadcast index
-    table gave delivery p99 18 s under churn against 11 s for a hash map (docs/SCALABILITY.md).
+    table gave delivery p99 18 s under churn against 11 s for a hash map (benchmark notes).
   - **Payloads are Spark's bytes:** Spark renders each field any rule selects once per record, as its `to_json` member
     (`hl7rt.render`), and the driver joins a rule's members. Never format numbers or timestamps in Python.
   - **Anything not simple runs as a Spark expression in the same read** (an array of the matched rules per chunk of
@@ -402,9 +402,9 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
   subscriber notebook needs Python 3.11+ (its client generator does): environment version 2 or later, 4 recommended.
 - **`--e2e` is the acceptance test** (26 live checks, local or as the subscriber bundle's `e2e` job). Add a check there for
   every new guarantee, in both languages (`tests/test_subscriber_examples.py` fails if their lists differ), and update
-  docs/subscriptions.md's table by hand. Checks take their fixtures from the app's settings (`e2e.forbidden_credential`,
+  the e2e table in the Python example's README by hand. Checks take their fixtures from the app's settings (`e2e.forbidden_credential`,
   `e2e.taken_topic`, `e2e.forbidden_table`, `e2e.own_topic`); an absent setting prints SKIP, never silence. Plans beyond
-  one SP: docs/SCALABILITY.md. The isolation harness (`examples/benchmarks/isolation.py`) is the scale version: 40 apps
+  one SP: the scalability notes (local). The isolation harness (`examples/benchmarks/isolation.py`) is the scale version: 40 apps
   × 40 rules over a table with a failure injected while the healthy apps are measured.
 - **Serverless JAR tasks need environment_version 4+** (`java_dependencies`). Binding a job's `run_as` to an SP needs
   the deployer to have **Service Principal: User** on it, so the app's job is its own bundle (`examples/subscribers/java`):
@@ -534,7 +534,7 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
 - Tests run with `TZ=UTC` and `spark.sql.session.timeZone=UTC` (collected timestamps convert to the
   process zone).
 
-## Live Power BI dashboard (see docs/powerbi.md)
+## Live Power BI dashboard (setup notes local: docs/private/powerbi.md)
 
 - **DirectQuery on small views, never imports.** `src/dashboards/powerbi/views.sql` holds pre-aggregated views over a short
   window in `<catalog>.powerbi`, and each visual runs one query per refresh. `tests/test_powerbi.py` keeps the views

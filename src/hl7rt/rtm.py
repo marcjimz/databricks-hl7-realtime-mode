@@ -11,7 +11,7 @@ from hl7rt.config import conf
 # Latency over batching on the producer side; Event Hubs Premium acks quickly.
 _SINK_TUNING = {"kafka.linger.ms": "0", "kafka.acks": "1"}
 
-# The hot path gives up on a hung Event Hubs request after 5 s (eventhubs.HUNG_REQUEST_GUARD). See docs/latency.md.
+# The hot path gives up on a hung Event Hubs request after 5 s (eventhubs.HUNG_REQUEST_GUARD). See the latency notes.
 HUNG_REQUEST_GUARD = eventhubs.HUNG_REQUEST_GUARD
 _SINK_DELIVERY = {"kafka.delivery.timeout.ms": "30000"}  # must be >= linger.ms + request.timeout.ms
 

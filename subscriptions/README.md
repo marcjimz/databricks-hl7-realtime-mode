@@ -85,7 +85,7 @@ caller can subscribe to exactly what it can `SELECT`. There is no onboarding ste
 | Edit storms don't slow the others | rules are placed when they change, never per batch | harness `churn` |
 
 Harness: `examples/benchmarks/isolation.py` (40 apps × 40 rules over the table, with each failure injected while
-healthy apps are measured). Results: `docs/SCALABILITY.md`, "Isolation harness".
+healthy apps are measured; its README has the scenarios and pass bars). Measured on dev, 2026-11-29: HARNESS_SUMMARY
 
 ## Troubleshooting
 

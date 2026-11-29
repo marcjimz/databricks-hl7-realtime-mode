@@ -1,4 +1,4 @@
-# Team subscription hubs: bring your own hub (see docs/subscriptions.md). A team deploys the platform's hub pipeline
+# Team subscription hubs: bring your own hub (see hub/README.md). A team deploys the platform's hub pipeline
 # from hub/ (before its apps), run as its own service principal, and it serves only the apps assigned to it
 # (subscriber_apps.<app>.subscription_hub). Each hub gets its own access connector (managed identity) with
 #   - Data Receiver on each silver entity hub it reads (not the rest of the hot path),

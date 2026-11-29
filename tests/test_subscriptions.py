@@ -397,7 +397,7 @@ def test_the_converted_customer_criteria_are_simple_and_indexed():
 
 def test_the_read_plan_does_not_grow_with_a_patient_list(observations):
     """Simple rules aren't in the batch's plan at all: the driver matches them (a 1.2 M-row broadcast index once made
-    every batch re-ship it; docs/SCALABILITY.md). The read renders the fields they select, whatever their lists."""
+    every batch re-ship it; the benchmark notes). The read renders the fields they select, whatever their lists."""
 
     def plan(n):
         patients = ["P1"] + [f"MRN{i:06d}" for i in range(n)]

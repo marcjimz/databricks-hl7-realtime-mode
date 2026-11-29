@@ -78,7 +78,7 @@ variables:
 
   # Real-Time Mode (hot path)
   rtm_trigger_interval:
-    description: RTM checkpoint interval (pipelines.trigger.interval). Each boundary pauses a hop ~2 s on Azure; see docs/latency.md.
+    description: RTM checkpoint interval (pipelines.trigger.interval). Each boundary pauses a hop ~2 s on Azure; see the latency notes.
     default: 15 minutes
   rtm_max_partitions:
     description: Kafka reader tasks per RTM flow (maxPartitions). Fixed on the GA channel; match the hub partition count.
@@ -125,7 +125,7 @@ variables:
     description: How often (seconds) the API compiles a caller's access to its sources again, revoking rules it can no longer compile.
     default: "600"
   hub_rules_per_projection:
-    description: Rules the subscription hub evaluates per projection (see docs/SCALABILITY.md for how it was chosen).
+    description: Rules the subscription hub evaluates per projection (see the hub's docstring for how it was chosen).
     default: 200
   hub_max_records_per_batch:
     description: Most silver records the subscription hub reads per micro-batch per source (it holds a batch in memory).

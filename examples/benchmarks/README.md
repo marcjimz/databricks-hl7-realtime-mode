@@ -13,7 +13,7 @@ warehouse compile skipped. `results/` (gitignored) holds one run's environment a
 
 Many apps, each following its own census of patients with the ED monitor's five rules (one per silver source), while
 the ED monitor itself measures how fast an edit goes live and how fast its records arrive. Results and method:
-docs/SCALABILITY.md, "Dynamic patient lists at the cap".
+the benchmark notes (kept locally).
 
 Prerequisites:
 - `make demo dev`, with the generator running;
@@ -57,7 +57,7 @@ Forty healthy virtual apps with forty rules each (1,600 rules, room under the 2,
 and four special ones: `iso-bad` (a rule that compiles but fails on every record), `iso-broken` (its own throwaway
 Event Hub, deleted mid-run), `iso-slow` (its own throwaway hub, read by a consumer that can't keep up), and `iso-churn`
 (thirty rule edits a minute). Each scenario runs a pre window, an injection window, and a recovery window, measures all
-three, and holds the injection to the pre window. Scenarios, measures, and pass criteria: docs/SCALABILITY.md,
+three, and holds the injection to the pre window. Scenarios, measures, and pass criteria: the benchmark notes,
 "Isolation harness"; the module docstring has the exact commands.
 
 Prerequisites:

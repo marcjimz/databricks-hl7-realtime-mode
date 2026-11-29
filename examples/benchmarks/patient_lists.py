@@ -7,7 +7,7 @@
 Each virtual app watches a census of `--patients` IDs with the ED monitor's five patient rules
 (examples/subscribers/python/patient_rules.py), one per silver source, so `seed 1000` is 200 censuses. A census holds
 --in-population IDs from the generator's background population (default 50 of its 50,000 patients: each rule matches
-0.1% of patients, as in docs/SCALABILITY.md) and the rest are patients with no traffic. `churn` edits censuses as a
+0.1% of patients, as in the benchmark notes) and the rest are patients with no traffic. `churn` edits censuses as a
 dynamic workflow does: each edit swaps one in-population patient and re-registers that census's five rules.
 
 The rules belong to a virtual app of their own, `perf-bench` (registered as the API's first contact would, through

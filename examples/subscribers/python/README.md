@@ -113,3 +113,41 @@ Unit tests (run by `make test`):
   same destination settings, mint from their own credential, and that the monitor exits from its main thread.
 - `tests/test_monitor_example.py`.
 - `tests/test_subscriber_notebook.py`. The notebook's token exchange, its pins against `uv.lock`, and its cells.
+
+## The 26 end-to-end checks (`--e2e`)
+
+The same list, in the same order, in the Java example (`tests/test_subscriber_examples.py` keeps them identical).
+Each run uses only `e2e-*` names and its own consumer group, cleans up after itself, and exits 1 if any check fails.
+
+| # | Check | Input | Expected |
+|---|---|---|---|
+| 1 | Sign in | the profile (or the job's identity) | a service principal |
+| 2 | Connection from the API | `GET /api/v1/connection` (a fresh app declares `[]` with its destination first) | the destination this app registered: `destination.topic` via `destination.credential` |
+| 3 | This app's hub | `GET /api/v1/connection` | the hub that runs its realtime rules (`edp_shared` or its team's) |
+| 4 | Own Event Hubs credential | a token minted straight from Unity Catalog, from the registered credential | token issued (the app holds ACCESS) |
+| 5 | Another credential | `e2e.forbidden_credential` (the hub's), minted the same way (SKIP if unset) | denied (no ACCESS) |
+| 6 | Read a hub that isn't this app's | `e2e.forbidden_topic`, a silver topic (SKIP if unset) | not authorized |
+| 7 | Write to its own hub (forge a notification) | its own topic | not authorized (Receiver only) |
+| 8 | Skip the API | the registry's old Data API URL, `e2e.data_api_url` (SKIP if unset) | not available |
+| 9 | Another app's topic | `PUT e2e-refused` with `destination {e2e.taken_topic, own credential}` (SKIP if unset) | `DESTINATION_TAKEN` |
+| 10 | A table you can't SELECT | the first source `/connection.access` marks not ok; else `e2e.forbidden_table`; else SKIP | Databricks' `INSUFFICIENT_PERMISSIONS` (or `TABLE_OR_VIEW_NOT_FOUND`; `SQL_NOT_ALLOWED` for a table that isn't a source) |
+| 11 | Misspelled column | `WHERE value_numm > 6` | `UNRESOLVED_COLUMN` (Databricks) |
+| 12 | Syntax error | `WHER value_num > 6` | `PARSE_SYNTAX_ERROR` (Databricks) |
+| 13 | Subquery | `WHERE value_num > (SELECT max(...) ...)` | `SQL_NOT_ALLOWED` |
+| 14 | Join | `... JOIN silver_encounters ...` | `SQL_NOT_ALLOWED` |
+| 15 | Function that reaches outside the record | `http_request(...)` | `SQL_NOT_ALLOWED` |
+| 16 | Another catalog's table | `FROM another_catalog.another_schema.silver_observations` | `SQL_NOT_ALLOWED` (or Databricks' own refusal) |
+| 17 | One refusal applies nothing | a valid and a misspelled rule together | 422, the valid one not registered |
+| 18 | Validate applies nothing | `POST /validate` | valid, not registered |
+| 19 | Register | potassium ≥ 6.5 by `observation_cd_desc`, fields `patient_id, value_num` | ACCEPTED, with the canonical SQL |
+| 20 | Hub runs it | that revision | ACTIVE |
+| 21 | Notification on its own hub | | exactly those fields, value ≥ 6.5 |
+| 22 | Same SQL again | identical rule | same revision, unchanged |
+| 23 | Change the rule | ≥ 7.0, add `units` | next revision, then ACTIVE |
+| 24 | Notification reflects the change | | new revision, new fields, value ≥ 7.0 |
+| 25 | Cancel | `DELETE` | CANCELLED by the hub |
+| 26 | Hub heartbeat | this app's hub, `silver_observations` | a batch within 2 minutes |
+
+The settings-gated rows print SKIP, never nothing. The e2e's rules are written for `silver_observations`: on a
+deployment whose only source is another table (the subscriptions bundle over `epic_realtime`, say), checks 10–26 don't
+apply; the notebook and `/connection`'s `access` are the live checks there.

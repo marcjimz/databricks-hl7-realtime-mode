@@ -8,7 +8,7 @@ prefix                = "hl7rtm" # Event Hubs and storage names are globally uni
 location              = "eastus2"
 catalog               = "hl7_rtm" # created by `make uc`; hubs are named <catalog>.<schema>.<table>
 
-# Data templates (docs/subscriptions.md): the sources and columns one workflow needs. A subscription that names a
+# Data templates (docs/integration.md): the sources and columns one workflow needs. A subscription that names a
 # template may read, filter on, and receive only its columns.
 # subscriber_templates = {
 #   "ed-respiratory-monitoring" = {
@@ -20,7 +20,7 @@ catalog               = "hl7_rtm" # created by `make uc`; hubs are named <catalo
 #   }
 # }
 
-# Subscriber apps (docs/subscriptions.md): each brings its own Databricks service principal, and is granted templates
+# Subscriber apps (docs/integration.md): each brings its own Databricks service principal, and is granted templates
 # and/or sources and columns of its own. Its realtime rules run on edp_shared, the platform's subscription hub, unless
 # subscription_hub names a team hub (below).
 # subscriber_apps = {

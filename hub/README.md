@@ -14,7 +14,7 @@ the matches to the app's own topic. There are two ways to get one, with the same
 
 Both deploy the same pipeline definition, `hub/resources/subscription_hub.yml`. The main bundle includes it with
 `subscription_hub=edp_shared`; this bundle deploys it under your hub's name. One pipeline with a flow per silver
-source carried 50 apps and 2,000 rules at delivery p99 2.9 s (docs/SCALABILITY.md).
+source carried 50 apps and 2,000 rules at delivery p99 2.9 s (the 50-app benchmark).
 
 Your hub's service principal reads every column of silver. The hub enforces each app's column grants in its own code,
 so running a hub means your team is trusted with silver.

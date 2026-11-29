@@ -81,7 +81,7 @@ EXPECTED_OPEN = {"dead-topic": {BROKEN}, "churn+dead-topic": {BROKEN}}  # apps w
 EXPECTED_FAILED = {"bad-rule": {BAD}}  # apps whose rules may be FAILED, per scenario
 PARK_S = 2.0  # hl7rt.delivery.PARK_S: what one stuck destination may add to a batch
 EXCLUDE_AFTER_OPEN_S = 3.0  # the batch after a circuit opening carries that wait: left out of `steady`
-P99_FACTOR, P99_MARGIN_MS, GAP_BOUND_S = 1.2, 1000, 30.0  # the pass bars (docs/SCALABILITY.md, "Isolation harness")
+P99_FACTOR, P99_MARGIN_MS, GAP_BOUND_S = 1.2, 1000, 30.0  # the pass bars (the harness README, "Isolation harness")
 
 
 # -- the load (pure) -------------------------------------------------------------------------------------------------

@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS subscription_registry.hubs (
   name                 text PRIMARY KEY CHECK (name ~ '^[a-z][a-z0-9_]{1,30}$'),
   principal            text,               -- the identity its pipeline runs as (a service principal's application ID)
   eventhubs_credential text,               -- its Unity Catalog service credential (hub_<name>_eventhubs)
-  max_enabled_rules    int  NOT NULL DEFAULT 2000,  -- per tier it runs (measured: docs/SCALABILITY.md)
+  max_enabled_rules    int  NOT NULL DEFAULT 2000,  -- per tier it runs (measured: the benchmark notes)
   runs_deferred        bool NOT NULL DEFAULT false,
   created_at           timestamptz NOT NULL DEFAULT now()
 );
@@ -134,7 +134,7 @@ CREATE TABLE IF NOT EXISTS subscription_registry.hub_heartbeat (
   PRIMARY KEY (hub, tier, source)
 );
 
--- Written by each hub per micro-batch: where the time goes (milliseconds per phase), for docs/SCALABILITY.md. A new
+-- Written by each hub per micro-batch: where the time goes (milliseconds per phase), for the benchmark notes. A new
 -- checkpoint numbers batches from 0 again, so a restarted hub's batches replace older rows.
 CREATE TABLE IF NOT EXISTS subscription_registry.hub_progress (
   hub        text NOT NULL REFERENCES subscription_registry.hubs ON DELETE CASCADE,

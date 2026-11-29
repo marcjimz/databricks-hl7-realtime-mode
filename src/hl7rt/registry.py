@@ -339,7 +339,7 @@ class Registry:
 
     def progress(self, source: str, batch_id: int, rules: int, ms: dict[str, int], rows: int = 0, delivered: int = 0,
                  parked: int = 0, age_ms: int | None = None, spark_ms: dict | None = None):  # fmt: skip
-        """Where this batch's time went (subscription_registry.hub_progress), for docs/SCALABILITY.md. A new checkpoint
+        """Where this batch's time went (subscription_registry.hub_progress), for the benchmark notes. A new checkpoint
         numbers batches from 0 again, so a restarted hub's batches replace older rows."""
         phases = ("refresh", "collect", "match", "bind", "deliver", "status")
         self.pool.run(

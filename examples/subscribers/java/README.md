@@ -100,3 +100,5 @@ Classes by role (`src/main/java/com/databricks/hl7/subscriber/`). Read the first
 In the workspace, the same checks run as a serverless job, as the app's service principal:
 `DATABRICKS_BUNDLE_ROOT=examples/subscribers/java databricks bundle deploy`, then `... bundle run e2e` (from the repo
 root). Binding the job to the service principal needs the deployer to have **Service Principal: User** on it.
+
+The 26 checks, one by one: the Python example's README (same list, same order).
