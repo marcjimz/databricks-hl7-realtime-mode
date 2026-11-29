@@ -19,7 +19,7 @@ Self-service: the platform configures nothing per app. The app's own identity ne
 |---|---|---|
 | 1 | **A Databricks service principal** (the app's identity): host, client ID, OAuth secret in profile `[<app>]` of `~/.databrickscfg` (`databricks.profile`, default: the app's name) | The app's team creates it. The secret stays in the profile, never in a settings file. |
 | 2 | **Membership of the subscribers group** (`hl7-subscribers` by default): SELECT on the source tables, CAN USE on the Subscription API's App and its SQL warehouse, the `databricks-sql-access` entitlement. Every rule is compiled **as the app**, so it can subscribe to exactly what it can read. | The platform team adds the service principal to the group. |
-| 3 | **Its own Event Hub and a UC service credential** whose identity has Event Hubs Data Receiver on it, with **ACCESS** granted to the service principal (`destination.topic`, `destination.credential`) | The platform team creates them (on dev: `subscriber_apps` in Terraform, then `make up`). |
+| 3 | **Its own Event Hub and a UC service credential** whose identity has Event Hubs Data Receiver on it, with **ACCESS** granted to the service principal (`destination.topic`, `destination.credential`) | The platform team creates them (the README's prerequisites; on dev: `subscriber_apps` in Terraform, then `make up`). |
 | 4 | **The Subscription API's app name** (the app looks up its URL, so a rebuilt workspace needs no change) | `api.app` (or `api.url` to set the URL directly) |
 
 The first declare carries the destination and registers the app; from then on the API keeps it, so both destination
@@ -45,13 +45,12 @@ The app's code and settings are the same either way. The platform assigns the hu
 - **Your own hub**, for a team that wants compute of its own. It's one always-on pipeline, however many apps it serves.
   1. The platform team adds the hub to Terraform (`subscriber_hubs`, with the service principal that runs it) and runs
      `make up`, then assigns the app to it in the registry (`UPDATE subscription_registry.apps SET hub = '<hub>'`).
-  2. Deploy the hub bundle **first**: `make hub dev HUB=<hub>` on dev. Elsewhere, run `databricks bundle deploy` in
-     `hub/` with `--var subscription_hub=<hub> --var hub_principal=<the SP's application ID>`.
+  2. Deploy the hub **first**: a team's own hub is the same bundle deployed to the team's target (README.md).
   3. Run the app unchanged. The e2e check "This app's hub" shows `<hub>`, and the heartbeat check reads that hub's.
 
   Rules with `tier: "deferred"` still run on `edp_shared`'s deferred hub and arrive on the same topic.
 
-On dev, `make registry` writes the settings to `apps/<app>.properties`. That file is gitignored, holds no secrets, and is
+On dev, `make demo` writes the settings to `apps/<app>.properties`. That file is gitignored, holds no secrets, and is
 rewritten on every run (the `e2e.*` URLs change when the workspace is rebuilt). Any setting can also be passed as
 `key=value`. `consumer.group` is optional and defaults to the profile name. The `e2e.*` lines are only for `--e2e`.
 

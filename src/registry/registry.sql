@@ -1,4 +1,4 @@
--- Subscription registry (Lakebase Postgres). Idempotent: infra/registry.py applies it on every `make registry`.
+-- Subscription registry (Lakebase Postgres). Idempotent: infra/registry.py applies it on every deploy (the registry_init job).
 --
 -- Only the Subscription API writes subscriptions (src/subscription_api, a Databricks App, as role
 -- `subscription_service`). The first time a principal calls it, the API registers it (subscription_api.register, below):

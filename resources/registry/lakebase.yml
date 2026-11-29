@@ -1,0 +1,31 @@
+# The subscription registry: a Lakebase (Postgres) project and its default database, owned by the bundle. The registry
+# holds every app's rules and status, so neither is ever destroyed or recreated by a deploy (prevent_destroy). The init
+# job (init_job.yml) applies the schema; the API and the hubs connect with credentials Unity Catalog mints for their
+# own identities (no native Postgres passwords).
+resources:
+  postgres_projects:
+    registry_project:
+      lifecycle:
+        prevent_destroy: true
+      project_id: ${var.registry_project}
+      display_name: HL7 subscriptions registry (${bundle.target})
+      enable_pg_native_login: false
+      default_endpoint_settings:
+        autoscaling_limit_min_cu: ${var.registry_min_cu}
+        autoscaling_limit_max_cu: ${var.registry_max_cu}
+        suspend_timeout_duration: ${var.registry_suspend_timeout}
+      custom_tags:
+        - key: project
+          value: hl7-subscriptions
+        - key: managed-by
+          value: databricks-asset-bundle
+
+  postgres_databases:
+    registry_database:
+      lifecycle:
+        prevent_destroy: true
+      parent: projects/${var.registry_project}/branches/production
+      database_id: ${var.registry_database_id}
+      postgres_database: ${var.registry_database}
+      replace_existing: true  # a new project already has this database: adopt it (and an existing registry's)
+      role: projects/${var.registry_project}/branches/production/roles/${var.registry_owner_role}

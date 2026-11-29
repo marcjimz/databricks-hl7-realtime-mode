@@ -16,7 +16,6 @@ dev = [
   "pyspark[connect]~=4.1.0",
   "pytest>=8.3",
   "ruff>=0.8",
-  "pre-commit>=4.0",
   "pyyaml>=6.0",
   "pg8000>=1.31",
   "databricks-sdk>=0.159",

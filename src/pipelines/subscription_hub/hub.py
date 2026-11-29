@@ -1,9 +1,9 @@
 """Subscription hub (micro-batch, NOT Real-Time Mode): silver entity topics -> each served app's own topic, by live
 rules.
 
-One pipeline per hub and tier (hub/resources/subscription_hub.yml): edp_shared, the platform's, or a team's own hub
-(hub/databricks.yml), each serving only the apps assigned to it; edp_shared's deferred pipeline runs every app's
-deferred rules. A flow per silver source (hl7.subscriptions.sources; unset, all of them), all sharing one engine
+One pipeline per tier (resources/hub/subscription_hub.yml): the realtime hub, and the deferred pipeline that runs every
+app's deferred rules. A team that wants its own hub deploys the bundle to its own target. A flow per silver source
+(hl7.subscriptions.sources; unset, all of them), all sharing one engine
 (hl7rt.engine): rules placed when they change, each batch read once, simple rules matched on the driver, the batch's
 decisions bound before they're published through a producer per app, so a retried batch decides as its first attempt
 did and one app's broken destination never holds up another's.

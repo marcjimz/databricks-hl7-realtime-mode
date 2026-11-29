@@ -1,165 +1,134 @@
-# HL7 on Spark Real-Time Mode.
+# The subscription hub. make <goal> [TARGET=<target>] [PROFILE=<Databricks CLI profile>]
 #
-#   make install          local Python env (uv)
-#   make test | lint      unit tests (local Spark) | ruff + terraform fmt
+#   make preflight TARGET=<t>   read-only checks of the workspace and the source table (a job; read its run output)
+#   make setup     TARGET=<t>   the first deploy into a workspace: registry, App, hubs; then the same as deploy
+#   make deploy    TARGET=<t>   validate, deploy, init the registry (idempotent), start the App and the hubs
+#   make stop      TARGET=<t>   stop the hubs and the App (stops billing)
+#   make validate  TARGET=<t>   bundle validate
+#   make registry  TARGET=<t>   the registry init job alone; it prints the admin GRANTs for the subscribers group
 #
-#   make up               build or rebuild Azure (Terraform plan -> you confirm -> apply), then make uc + registry
-#   make uc               create or repair the Unity Catalog catalog and credentials (idempotent)
-#   make registry         create or repair the Lakebase subscription registry and its hubs (idempotent); apps register
-#                         themselves through the API, so it prints the admin GRANTs for the subscribers group instead
+#   make test | lint            unit tests (local Spark, a throwaway PostgreSQL) and the Java tests | ruff + terraform fmt
+#   make python-client          regenerate the Python example's API client from docs/api/openapi.json
 #
-#   make demo dev         deploy, start every pipeline, both feeds, and the Subscription API; print the URLs
-#   make clear-data dev   empty the Delta tables and refill from live data (~2 min; RTM keeps running)
-#   make stop dev         stop the feeds, every pipeline, and the Subscription API (stops Databricks billing)
+# The owner's dev sandbox (TARGET=dev; infra/azure): make up (Terraform plan -> you confirm -> apply, then make uc),
+# make demo (the hub plus the HL7 feed, its pipelines, and the dashboards), make clear-data, make stop.
 #
-#   make hub dev HUB=<name>        deploy and start a team's own subscription hub (hub/; terraform var subscriber_hubs)
-#   make hub-stop dev HUB=<name>   stop it
-#
-#   make subscriptions TARGET=<env>       the subscription layer alone, into a workspace that has its own data, no
-#                                         Terraform (subscriptions/; your environment: subscriptions/targets/<env>.yml):
-#                                         registry, deploy, start the Subscription API, its role, start the hub; then it
-#                                         prints the admin GRANTs (the subscribers group) for you to run once
-#   make subscriptions-stop TARGET=<env>  stop its hub pipeline and its Subscription API
-#
-# The subscriber examples run on their own, from the repo root:
-#   uv run python examples/subscribers/python/subscriber.py [--e2e]   (Python; make python-client regenerates its API client)
-#   java -jar examples/subscribers/java/target/hl7-subscriber.jar [--e2e]   (Java; its workspace E2E job is its own bundle)
-#
-# Your environment lives in infra/azure/terraform.tfvars (gitignored). Auth is the Azure CLI (`az login`) against the
-# workspace in Terraform's outputs, so a rebuilt workspace needs no login or config.
+# Identity: the Databricks CLI's default profile, or PROFILE=<name>. The subscriber examples run from the repo root:
+#   uv run python examples/subscribers/python/subscriber.py [--e2e]
+#   java -jar examples/subscribers/java/target/hl7-subscriber.jar [--e2e]
 
-ENVS   := dev
-TARGET := $(filter $(ENVS),$(MAKECMDGOALS))
+TARGET ?= dev
 DBX    := databricks
-BUNDLE := $(DBX) bundle
+BUNDLE := $(DBX) bundle -t $(TARGET)
 TF     := terraform -chdir=infra/azure
 
-# Workspace, catalog, and namespace come from Terraform outputs (they change when the sandbox is rebuilt).
+ifdef PROFILE
+export DATABRICKS_CONFIG_PROFILE := $(PROFILE)
+endif
+
+# dev only: the workspace, catalog, and namespace come from Terraform outputs (they change when the sandbox is
+# rebuilt). Nothing is exported for any other target, so a target's block in databricks.yml is its whole environment.
+ifeq ($(TARGET),dev)
 tf_out = $(shell $(TF) output -raw $(1) 2>/dev/null)
 export DATABRICKS_HOST         ?= $(call tf_out,workspace_url)
 export DATABRICKS_AUTH_TYPE    ?= azure-cli
 export BUNDLE_VAR_catalog      ?= $(call tf_out,catalog)
 export BUNDLE_VAR_eh_namespace ?= $(call tf_out,eh_namespace)
+endif
 
-# edp_shared, the platform's subscription hub: realtime (hub/resources/subscription_hub.yml) and every app's deferred rules.
 HUBS       := subscription_hub subscription_hub_deferred
-PIPELINES  := hl7_bronze hl7_silver lakehouse epic_json $(HUBS)
+DEMO_PIPES := hl7_bronze hl7_silver lakehouse epic_json
 GENERATORS := hl7_generator epic_json_generator
-# A team hub (make hub HUB=<name>): its service principal, from terraform output subscriber_hubs.
-hub_principal = $(if $(HUB),$(shell $(TF) output -json subscriber_hubs 2>/dev/null | python3 -c 'import sys,json;print(json.load(sys.stdin).get("$(HUB)",{}).get("application_id",""))' 2>/dev/null))
+summary     = $$($(BUNDLE) summary -o json | python3 -c "import sys,json;print(json.load(sys.stdin)['resources']['$(1)']['$(2)']['$(3)'])")
 active_runs = $(DBX) jobs list-runs --job-id $$id --active-only -o json | python3 -c 'import sys,json;print(len(json.load(sys.stdin) or []))'
-resource_id = $$($(BUNDLE) summary -t $(TARGET) -o json | python3 -c "import sys,json;print(json.load(sys.stdin)['resources']['$(1)']['$(2)']['id'])")
+app_url     = $$($(DBX) apps get $(call summary,apps,subscription_api,name) -o json | python3 -c 'import sys,json;print(json.load(sys.stdin)["url"])')
 
-.PHONY: help install test lint python-client up uc registry \
-	demo clear-data stop hub hub-stop subscriptions subscriptions-stop guard-target guard-hub guard-subscriptions $(ENVS)
+.PHONY: help install validate deploy setup preflight registry stop examples demo clear-data up uc guard-dev test lint python-client
 
 help:
-	@sed -n '3,30p' $(MAKEFILE_LIST) | sed 's/^# \{0,1\}//'
-
-guard-target:
-	@test -n "$(TARGET)" || { echo "error: name the environment, e.g. 'make demo dev' (one of: $(ENVS))"; exit 2; }
-
-guard-hub:
-	@test -n "$(HUB)" || { echo "error: name the hub, e.g. 'make hub dev HUB=lab_team' (a key of subscriber_hubs)"; exit 2; }
-	@test -n "$(hub_principal)" || { echo "error: hub $(HUB) isn't in terraform output subscriber_hubs (add it, then make up)"; exit 2; }
+	@sed -n '2,20p' $(MAKEFILE_LIST) | sed 's/^# \{0,1\}//'
 
 install:
 	uv sync
+
+validate:
+	$(BUNDLE) validate
+
+# Every deploy: the registry init job runs as the deployer (the registry's owner) and is idempotent; continuous
+# pipelines start on `run` if stopped (running ones are left alone).
+deploy:
+	$(BUNDLE) validate
+	$(BUNDLE) deploy
+	$(BUNDLE) run registry_init
+	@$(BUNDLE) run subscription_api >/dev/null && echo "started subscription_api"
+	@for p in $(HUBS); do $(BUNDLE) run --no-wait $$p >/dev/null 2>&1 && echo "started $$p" || echo "running $$p"; done
+	@printf 'subscription API: %s (the guide: /docs)\n' "$(app_url)"
+
+# The first deploy into a workspace: the first pass creates the Lakebase project and the App (and its service
+# principal); the second settles whatever depended on them. Then the usual deploy.
+setup:
+	$(BUNDLE) validate
+	-$(BUNDLE) deploy
+	$(BUNDLE) deploy
+	@$(MAKE) --no-print-directory deploy TARGET=$(TARGET)
+
+preflight:
+	$(BUNDLE) run preflight
+
+registry:
+	$(BUNDLE) run registry_init
+
+stop:
+	@for p in $(HUBS); do $(DBX) pipelines stop $(call summary,pipelines,$$p,id) >/dev/null && echo "stopped $$p"; done
+	@$(DBX) apps stop $(call summary,apps,subscription_api,name) >/dev/null 2>&1 && echo "stopped subscription_api" || true
+ifeq ($(TARGET),dev)
+	@for j in $(GENERATORS); do id=$(call summary,jobs,$$j,id); $(DBX) jobs cancel-all-runs --job-id $$id >/dev/null; \
+	  while [ "$$($(active_runs))" != "0" ]; do sleep 5; done; echo "stopped $$j"; done
+	@for p in $(DEMO_PIPES); do $(DBX) pipelines stop $(call summary,pipelines,$$p,id) >/dev/null && echo "stopped $$p"; done
+endif
 
 test:
 	uv run pytest
 	mvn -q -f examples/subscribers/java/pom.xml test
 
 lint:
-	uv run ruff check src tests infra subscriptions examples/subscribers/python examples/benchmarks
-	uv run ruff format --check src tests infra subscriptions examples/subscribers/python examples/benchmarks
+	uv run ruff check src tests infra examples/subscribers/python examples/benchmarks
+	uv run ruff format --check src tests infra examples/subscribers/python examples/benchmarks
 	terraform fmt -check -recursive infra
-
-# The plan is applied only after you confirm it (never auto-approved).
-up:
-	@test -f infra/azure/terraform.tfvars || { echo "error: cp infra/azure/terraform.tfvars.example infra/azure/terraform.tfvars"; exit 2; }
-	@$(TF) init -input=false >/dev/null
-	@$(TF) plan -input=false -out=tfplan
-	@read -p "Apply this plan? [y/N] " ok && [ "$$ok" = y ] || { echo "not applied"; rm -f infra/azure/tfplan; exit 1; }
-	@$(TF) apply -input=false tfplan && rm -f infra/azure/tfplan
-	@$(MAKE) --no-print-directory uc registry
 
 # The Python example's API client, generated from docs/api/openapi.json (it also regenerates itself when the contract changes).
 python-client:
 	@rm -rf examples/subscribers/python/generated && uv run python -c 'import sys; sys.path.insert(0, "examples/subscribers/python"); import build; build.ensure()' && echo "generated examples/subscribers/python/generated/hl7_subscriptions_client from docs/api/openapi.json"
 
-uc:
-	@DBX="$(DBX)" infra/uc.sh
+# -- The owner's dev sandbox ------------------------------------------------------------------------------------------
+guard-dev:
+	@test "$(TARGET)" = dev || { echo "error: this goal is for the owner's dev sandbox (TARGET=dev)"; exit 2; }
 
-registry:
-	@uv run python infra/registry.py
+# The example apps' settings (examples/subscribers/apps/<app>.properties, gitignored) from Terraform's subscriber_apps.
+examples: guard-dev
+	@uv run python infra/registry.py --target dev --examples
 
-# Continuous pipelines start on deploy; `run` starts any that are stopped (running ones are left alone). The registry
-# is brought up to date first, so a hub starting new code finds its tables; once more at the end for the API's grants.
-demo: guard-target
-	@HL7_API_APP=hl7-subscriptions-$(TARGET) uv run python infra/registry.py | grep -v '^ok'
-	$(BUNDLE) deploy -t $(TARGET)
-	@for p in $(PIPELINES); do $(BUNDLE) run -t $(TARGET) --no-wait $$p >/dev/null 2>&1 && echo "started $$p" || echo "running $$p"; done
-	@for j in $(GENERATORS); do id=$(call resource_id,jobs,$$j); \
-	  if [ "$$($(active_runs))" = "0" ]; then $(BUNDLE) run -t $(TARGET) --no-wait $$j >/dev/null && echo "started $$j"; else echo "running $$j"; fi; done
-	@$(BUNDLE) run -t $(TARGET) subscription_api >/dev/null && echo "started subscription_api"
-	@HL7_API_APP=hl7-subscriptions-$(TARGET) uv run python infra/registry.py | grep -v '^ok'
-	@$(BUNDLE) summary -t $(TARGET) -o json | python3 -c "import sys,json; d=json.load(sys.stdin)['resources']['dashboards']; \
-	  print('workspace:               $(DATABRICKS_HOST)'); print('latency dashboard:       ' + d['hl7_latency']['url']); \
-	  print('subscriptions dashboard: ' + d['hl7_subscriptions']['url'])"
-	@printf 'subscription API:        %s (contract: /docs)\n' "$$($(DBX) apps get hl7-subscriptions-$(TARGET) -o json | python3 -c 'import sys,json;print(json.load(sys.stdin)["url"])')"
+# The platform plus the HL7 demo: every pipeline, both feeds, the dashboards' URLs.
+demo: guard-dev deploy examples
+	@for p in $(DEMO_PIPES); do $(BUNDLE) run --no-wait $$p >/dev/null 2>&1 && echo "started $$p" || echo "running $$p"; done
+	@for j in $(GENERATORS); do id=$(call summary,jobs,$$j,id); \
+	  if [ "$$($(active_runs))" = "0" ]; then $(BUNDLE) run --no-wait $$j >/dev/null && echo "started $$j"; else echo "running $$j"; fi; done
+	@$(BUNDLE) summary -o json | python3 -c "import sys,json; d=json.load(sys.stdin)['resources']['dashboards']; \
+	  print('latency dashboard:       ' + d['hl7_latency']['url']); print('subscriptions dashboard: ' + d['hl7_subscriptions']['url'])"
 
 # A full refresh of the mirror empties the Delta tables the dashboard reads and restarts them at the live edge.
-clear-data: guard-target
-	@$(DBX) pipelines stop $(call resource_id,pipelines,lakehouse) >/dev/null
-	@$(BUNDLE) run -t $(TARGET) --no-wait --full-refresh-all lakehouse >/dev/null && echo "cleared; tables refill within ~2 minutes"
+clear-data: guard-dev
+	@$(DBX) pipelines stop $(call summary,pipelines,lakehouse,id) >/dev/null
+	@$(BUNDLE) run --no-wait --full-refresh-all lakehouse >/dev/null && echo "cleared; tables refill within ~2 minutes"
 
-# Waits for the feeds to stop, so a following `make demo` doesn't queue behind them.
-stop: guard-target
-	@for j in $(GENERATORS); do id=$(call resource_id,jobs,$$j); $(DBX) jobs cancel-all-runs --job-id $$id >/dev/null; \
-	  while [ "$$($(active_runs))" != "0" ]; do sleep 5; done; \
-	  echo "stopped $$j"; done
-	@for p in $(PIPELINES); do $(DBX) pipelines stop $(call resource_id,pipelines,$$p) >/dev/null && echo "stopped $$p"; done
-	@$(DBX) apps stop hl7-subscriptions-$(TARGET) >/dev/null 2>&1 && echo "stopped subscription_api" || true
+# Azure (Terraform): the plan is applied only after you confirm it (never auto-approved); then Unity Catalog.
+up: guard-dev
+	@test -f infra/azure/terraform.tfvars || { echo "error: cp infra/azure/terraform.tfvars.example infra/azure/terraform.tfvars"; exit 2; }
+	@$(TF) init -input=false >/dev/null
+	@$(TF) plan -input=false -out=tfplan
+	@read -p "Apply this plan? [y/N] " ok && [ "$$ok" = y ] || { echo "not applied"; rm -f infra/azure/tfplan; exit 1; }
+	@$(TF) apply -input=false tfplan && rm -f infra/azure/tfplan
+	@$(MAKE) --no-print-directory uc
 
-# A team's own subscription hub (hub/, the same pipeline as edp_shared), run as its service principal: deploy it before
-# its apps register rules. The bundle's local cache is per target, not per hub, so it's cleared first (another hub's
-# state there would make the deploy rename that hub's pipeline into this one); the hub's state lives in the workspace.
-HUB_BUNDLE = cd hub && BUNDLE_VAR_subscription_hub=$(HUB) BUNDLE_VAR_hub_principal=$(hub_principal) $(BUNDLE)
-hub_pipeline = $(DBX) pipelines list-pipelines --filter "name LIKE 'hl7rt-$(TARGET)-hub-$(HUB)'" -o json | \
-	python3 -c 'import sys,json;print(next(p["pipeline_id"] for p in json.load(sys.stdin) if p["name"] == "hl7rt-$(TARGET)-hub-$(HUB)"))'
-hub: guard-target guard-hub
-	@rm -rf hub/.databricks/bundle/$(TARGET)
-	$(HUB_BUNDLE) deploy -t $(TARGET)
-	@$(HUB_BUNDLE) run -t $(TARGET) --no-wait subscription_hub >/dev/null 2>&1 && echo "started hub $(HUB)" || echo "running hub $(HUB)"
-
-hub-stop: guard-target guard-hub
-	@$(DBX) pipelines stop $$($(hub_pipeline)) >/dev/null && echo "stopped hub $(HUB)"
-
-# The subscription layer alone (subscriptions/: the Subscription API and edp_shared over your own Delta tables), no
-# Terraform: its target file subscriptions/targets/<env>.yml is the whole environment, for the registry and the bundle
-# alike. What this Makefile exports for dev is dropped first: the host and auth, and every BUNDLE_VAR_*, which would win
-# over the target's variables (BUNDLE_VAR_catalog over its catalog). From a Git folder in the workspace, the notebook
-# subscriptions/setup.py runs the same steps. Commands run in subscriptions/ with -t, so they use the target's workspace.
-SUBS_ENV = unset DATABRICKS_HOST DATABRICKS_AUTH_TYPE $$(env | sed -n 's/^\(BUNDLE_VAR_[A-Za-z0-9_]*\)=.*/\1/p');
-subs_resource = $$($(BUNDLE) summary -t $(TARGET) -o json | python3 -c "import sys,json;print(json.load(sys.stdin)['resources']['$(1)']['$(2)']['$(3)'])")
-
-guard-subscriptions:
-	@test -n "$(TARGET)" || { echo "error: name the target, e.g. 'make subscriptions TARGET=test' (subscriptions/targets/<env>.yml)"; exit 2; }
-	@test -f subscriptions/targets/$(TARGET).yml || { echo "error: no subscriptions/targets/$(TARGET).yml (copy subscriptions/target.example.yml there and name its target $(TARGET))"; exit 2; }
-
-subscriptions: guard-subscriptions
-	@$(SUBS_ENV) uv run python infra/registry.py --target $(TARGET) --phase before-deploy
-	@$(SUBS_ENV) cd subscriptions && $(BUNDLE) deploy -t $(TARGET)
-	@$(SUBS_ENV) cd subscriptions && $(BUNDLE) run -t $(TARGET) subscription_api >/dev/null && echo "started subscription_api"
-	@$(SUBS_ENV) uv run python infra/registry.py --target $(TARGET) --phase after-deploy
-	@$(SUBS_ENV) cd subscriptions && for p in subscription_hub; do $(BUNDLE) run -t $(TARGET) --no-wait $$p >/dev/null 2>&1 && echo "started $$p" || echo "running $$p"; done
-	@$(SUBS_ENV) cd subscriptions && printf 'subscription API: %s (contract: /docs)\n' "$$($(DBX) apps get $(call subs_resource,apps,subscription_api,name) -t $(TARGET) -o json | python3 -c 'import sys,json;print(json.load(sys.stdin)["url"])')"
-
-subscriptions-stop: guard-subscriptions
-	@$(SUBS_ENV) cd subscriptions && for p in subscription_hub; do $(DBX) pipelines stop $(call subs_resource,pipelines,$$p,id) -t $(TARGET) >/dev/null && echo "stopped $$p"; done
-	@$(SUBS_ENV) cd subscriptions && $(DBX) apps stop $(call subs_resource,apps,subscription_api,name) -t $(TARGET) >/dev/null 2>&1 && echo "stopped subscription_api" || true
-
-# Environment words are goals too; make them no-ops.
-$(ENVS):
-	@:
+uc: guard-dev
+	@DBX="$(DBX)" infra/uc.sh

@@ -2,21 +2,21 @@
 # MAGIC %md
 # MAGIC # Preflight: can the subscription layer run in this workspace?
 # MAGIC
-# MAGIC Run this **before** deploying anything (subscriptions/README.md, step 1). It's read-only: it creates, changes,
-# MAGIC and starts nothing. It checks the source table the hub would read, the platform features the subscription layer
-# MAGIC needs (Lakebase, Databricks Apps, a serverless SQL warehouse, UC service credentials, network to Event Hubs and
-# MAGIC PyPI), your grants, and the subscribers group's: the Subscription API compiles every rule **as its caller** on
-# MAGIC that warehouse (`DESCRIBE QUERY`), so this runs the same statement as you.
+# MAGIC Run this **before** deploying (README.md): `make preflight TARGET=<target>` runs it as a job with the target's
+# MAGIC values (resources/registry/preflight_job.yml); or open it on **serverless** compute, set the widgets, Run all.
+# MAGIC It's read-only: it creates, changes, and starts nothing. It checks the source table the hub would read, the
+# MAGIC platform features the hub needs (Lakebase, Databricks Apps, a serverless SQL warehouse, UC service credentials,
+# MAGIC network to Event Hubs and PyPI), your grants, and the subscribers group's: the Subscription API compiles every
+# MAGIC rule **as its caller** on that warehouse (`DESCRIBE QUERY`), so this runs the same statement as you.
 # MAGIC
 # MAGIC **It prints no row values.** Only schema, table metadata, counts, rates, and null percentages; the one exception
 # MAGIC is the count per `msg_type` code (e.g. `ADT^A04`), which helps write a first rule: turn `show_msg_types` off to
 # MAGIC skip it.
 # MAGIC
-# MAGIC 1. Attach **serverless** compute.
-# MAGIC 2. Set the widgets: the source table (`catalog.schema.table`) is required; the SQL warehouse (by name) is the
-# MAGIC    one the API will compile on; the Event Hubs namespace and a UC service credential are optional (they test the
-# MAGIC    network path and your ACCESS on it); the subscribers group is the one your target names (`subscriber_group`).
-# MAGIC 3. **Run all**, then share the summary at the bottom (the table and the JSON under it).
+# MAGIC The widgets: the source table (`catalog.schema.table`; a comma list checks the first; `silver` means the hub
+# MAGIC reads the silver topics, so there is no table to check); the SQL warehouse (by name) the API compiles on; the
+# MAGIC Event Hubs namespace and the hub's UC service credential (they test the network path and your ACCESS on it); the
+# MAGIC subscribers group (`subscriber_group`). Share the summary at the bottom (the table and the JSON under it).
 
 # COMMAND ----------
 
@@ -44,7 +44,8 @@ dbutils.widgets.text("subscriber_group", "hl7-subscribers", "8. Subscribers grou
 # COMMAND ----------
 
 w = WorkspaceClient()
-SOURCE = dbutils.widgets.get("source_table").strip()
+SOURCES = [s.strip() for s in dbutils.widgets.get("source_table").split(",") if s.strip() and s.strip() != "silver"]
+SOURCE = SOURCES[0] if SOURCES else ""  # a comma list: the first is checked in depth; `silver`: no table at all
 NAMESPACE = dbutils.widgets.get("eventhubs_namespace").strip().removesuffix(".servicebus.windows.net")
 CREDENTIAL = dbutils.widgets.get("eventhubs_credential").strip()
 SHOW_MSG_TYPES = dbutils.widgets.get("show_msg_types") == "yes"
@@ -126,7 +127,11 @@ record("workspace", "runtime", "INFO", FACTS["runtime"])
 
 TABLE_OK = False
 SCHEMA_FIELDS = []
-if not CATALOG:
+if len(SOURCES) > 1:
+    record("table", "sources", "INFO", f"{len(SOURCES)} tables; checking the first in depth: {SOURCES}")
+if not CATALOG and not SOURCES:
+    record("table", "source_table", "INFO", "silver: the hub reads the silver topics, so there is no table to check")
+elif not CATALOG:
     record("table", "source_table", "FAIL", "set the source_table widget to catalog.schema.table")
 else:
     info = attempt("table", "get", lambda: w.tables.get(SOURCE))

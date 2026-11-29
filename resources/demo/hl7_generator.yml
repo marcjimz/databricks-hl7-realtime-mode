@@ -1,0 +1,28 @@
+# Continuous synthetic raw HL7 v2 feed into the raw_hl7 topic. Started by `make demo <env>`, stopped by `make stop <env>`.
+# Owner's demo: declared under the dev target only (a customer target never deploys it).
+targets:
+  dev:
+    resources:
+      jobs:
+        hl7_generator:
+          name: hl7rt-${bundle.target}-hl7-generator
+          max_concurrent_runs: 1
+          tasks:
+            - task_key: generate
+              environment_key: generator
+              python_wheel_task:
+                package_name: hl7rt
+                entry_point: hl7-generator
+                parameters:
+                  - --namespace=${var.eh_namespace}
+                  - --service-credential=${var.eh_service_credential}
+                  - --topic=${var.hl7_raw_topic}
+                  - --rate=${var.generator_rate}
+                  - --journeys-per-minute=${var.generator_journeys_per_minute}
+          environments:
+            - environment_key: generator
+              spec:
+                environment_version: "3"
+                dependencies:
+                  - ../../.build/*.whl
+                  - confluent-kafka>=2.6

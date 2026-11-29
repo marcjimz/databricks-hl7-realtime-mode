@@ -17,7 +17,7 @@ the benchmark notes (kept locally).
 
 Prerequisites:
 - `make demo dev`, with the generator running;
-- `make registry`, with the `sp-hl7-ed-monitor` app onboarded;
+- `make demo` (dev), so the example apps' settings exist;
 - Azure CLI login as the deployer.
 
 ```bash

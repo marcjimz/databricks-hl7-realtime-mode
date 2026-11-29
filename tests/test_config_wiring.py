@@ -2,8 +2,8 @@
 
 Pipelines read settings via hl7rt.config.conf(spark, "<key>"[, default]). A key read without a
 default (in the pipeline's sources or any hl7rt module they import, transitively) must be set under
-`configuration:` as `hl7.<key>` in the pipeline's resources/pipelines/*.yml (or hub/resources/), so nothing
-environment-specific can be hardcoded or silently missing.
+`configuration:` as `hl7.<key>` in the pipeline's resource (resources/hub/subscription_hub.yml, or the demo's
+resources/demo/*.yml), so nothing environment-specific can be hardcoded or silently missing.
 """
 
 import ast
@@ -14,6 +14,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
+HUB_DEFINITION = ROOT / "resources/hub/subscription_hub.yml"  # both hub pipelines (realtime and deferred)
 
 
 def _tree(path: Path) -> ast.AST:
@@ -57,15 +58,17 @@ def _keys_for(sources: list[Path]) -> set[str]:
     return keys
 
 
-# Pipeline definitions: the main bundle's resources/pipelines/, plus the subscription hub's, which hub/resources/ holds
-# for both bundles (the main one includes it for edp_shared; hub/databricks.yml deploys it as a team's own hub).
-HUB_DEFINITION = ROOT / "hub/resources/subscription_hub.yml"
+def _yaml(path: str):
+    return yaml.safe_load((ROOT / path).read_text())
 
 
 def _pipeline_resources():
-    for f in [*sorted((ROOT / "resources" / "pipelines").glob("*.yml")), HUB_DEFINITION]:
-        for name, spec in yaml.safe_load(f.read_text())["resources"]["pipelines"].items():
+    """Every pipeline the bundle deploys: the demo's (dev only, under targets.dev) and the hub's."""
+    for f in sorted((ROOT / "resources" / "demo").glob("*.yml")):
+        for name, spec in _yaml(str(f.relative_to(ROOT)))["targets"]["dev"]["resources"].get("pipelines", {}).items():
             yield f, name, spec
+    for name, spec in _hubs().items():
+        yield HUB_DEFINITION, name, spec
 
 
 def _source_dir(spec) -> str:
@@ -88,7 +91,7 @@ def test_required_config_keys_are_wired():
         assert not missing, f"{f.name}:{name} is missing configuration for: {sorted('hl7.' + k for k in missing)}"
 
 
-# The subscription hub's settings, read in its sources by name (B2's engine); every hub pipeline sets each of them.
+# The subscription hub's settings, read in its sources by name (the engine); every hub pipeline sets each of them.
 HUB_KEYS = {
     "hl7.subscriptions.hub", "hl7.subscriptions.tier", "hl7.subscriptions.on_failure", "hl7.subscriptions.chunk",
     "hl7.subscriptions.max_records_per_batch", "hl7.eh.namespace", "hl7.eh.service_credential",
@@ -96,15 +99,9 @@ HUB_KEYS = {
 }  # fmt: skip
 
 
-def _yaml(path: str):
-    return yaml.safe_load((ROOT / path).read_text())
-
-
 def _hubs():
-    """Every hub pipeline: the shared definition (edp_shared's realtime hub, or a team's), and edp_shared's deferred."""
-    hubs = dict(_yaml("hub/resources/subscription_hub.yml")["resources"]["pipelines"])
-    hubs.update(_yaml("resources/pipelines/subscription_hub.yml")["resources"]["pipelines"])
-    return hubs
+    """Both hub pipelines, from the one definition."""
+    return dict(_yaml("resources/hub/subscription_hub.yml")["resources"]["pipelines"])
 
 
 def test_every_hub_sets_its_settings_and_a_topic_for_every_source():
@@ -116,7 +113,7 @@ def test_every_hub_sets_its_settings_and_a_topic_for_every_source():
         assert needed <= set(hub["configuration"]), f"{name} lacks {sorted(needed - set(hub['configuration']))}"
 
 
-# Delta tables instead of the silver topics (hub key -> bundle variable): which tables, and how a row gets the
+# Streaming tables instead of the silver topics (hub key -> bundle variable): which tables, and how a row gets the
 # coordinates notifications carry (partition, offset, source_ts) and the batch bound.
 TABLE_KEYS = {
     "hl7.subscriptions.tables": "subscription_tables",
@@ -127,80 +124,52 @@ TABLE_KEYS = {
 }
 
 
-def test_every_hub_can_read_delta_tables_instead_of_the_silver_topics():
+def _variables() -> dict:
+    return _yaml("databricks.yml")["variables"]
+
+
+def test_every_hub_can_read_streaming_tables_instead_of_the_silver_topics():
     for name, hub in _hubs().items():
         for key, var in TABLE_KEYS.items():
             assert hub["configuration"].get(key) == f"${{var.{var}}}", f"{name}: {key}"
-    root, team = _variables("databricks.yml"), _variables("hub/databricks.yml")
-    for var in TABLE_KEYS.values():
-        assert root[var] == team[var], f"{var}: the same default and description in both bundles"
-    assert {var: root[var]["default"] for var in TABLE_KEYS.values()} == {
+    assert {var: _variables()[var]["default"] for var in TABLE_KEYS.values()} == {
         "subscription_tables": "silver",  # the silver topics, as before
         "subscription_table_partition": "0",
         "subscription_table_offset": "xxhash64(msg_id)",
         "subscription_table_ts": "_ingested_at",
         "subscription_table_max_files": "100",
     }
-    (api,) = _yaml("resources/apps/subscription_api.yml")["resources"]["apps"].values()
-    env = {e["name"]: e.get("value") for e in api["config"]["env"]}
+    env = {e["name"]: e.get("value") for e in _api()["config"]["env"]}
     assert env["HL7_SOURCE_TABLES"] == "${var.subscription_tables}", "the API accepts the sources the hub reads"
 
 
-def test_one_hub_definition_serves_both_patterns():
-    """edp_shared (main bundle) and a team's own hub (hub/) deploy the same file: one pipeline, a flow per source."""
-    assert "hub/resources/*.yml" in _yaml("databricks.yml")["include"]
-    assert _yaml("hub/databricks.yml")["include"] == ["resources/*.yml"]
-    assert [p.name for p in (ROOT / "hub/resources").glob("*.yml")] == ["subscription_hub.yml"]
-    ((name, hub),) = _yaml("hub/resources/subscription_hub.yml")["resources"]["pipelines"].items()
-    conf = hub["configuration"]
-    assert name == "subscription_hub" and "${var.subscription_hub}" in hub["name"]
-    assert conf["hl7.subscriptions.hub"] == "${var.subscription_hub}"
-    assert conf["hl7.subscriptions.tier"] == "realtime"
-    assert "hl7.subscriptions.sources" not in conf, "one pipeline serves every source (the benchmark notes)"
-    assert conf["pipelines.trigger.interval"] == "${var.hub_trigger_interval_seconds} seconds"
-    assert hub["schema"] == "${var.hub_schema}" and conf["hl7.eh.service_credential"] == "${var.hub_service_credential}"
-
-
-def test_the_deferred_hub_is_the_shared_definition_on_a_longer_trigger():
-    """Deferred rules of every app (whatever its hub) run on edp_shared's deferred pipeline, so only the main bundle
-    has it. Same code and settings as the shared definition; only the name, tier, and trigger differ."""
+def test_the_hub_is_one_definition_with_a_pipeline_per_tier():
+    """One file, one anchor pair, two pipelines: realtime (1 s) and deferred (a longer trigger). The hub writes no
+    tables; its target schema is the bundle's."""
     hubs = _hubs()
     assert set(hubs) == {"subscription_hub", "subscription_hub_deferred"}
     shared, deferred = hubs["subscription_hub"], hubs["subscription_hub_deferred"]
+    conf = shared["configuration"]
+    assert "${var.subscription_hub}" in shared["name"] and conf["hl7.subscriptions.hub"] == "${var.subscription_hub}"
+    assert conf["hl7.subscriptions.tier"] == "realtime"
+    assert "hl7.subscriptions.sources" not in conf, "one pipeline serves every source (the benchmark notes)"
+    assert conf["pipelines.trigger.interval"] == "${var.hub_trigger_interval_seconds} seconds"
+    assert shared["schema"] == "${resources.schemas.hub.name}", "the bundle creates the schema"
+    assert conf["hl7.eh.service_credential"] == "${var.hub_service_credential}"
     assert deferred["configuration"].pop("hl7.subscriptions.tier") == "deferred"
-    assert shared["configuration"].pop("hl7.subscriptions.tier") == "realtime"
+    shared["configuration"].pop("hl7.subscriptions.tier")
     assert deferred["configuration"].pop("pipelines.trigger.interval") == "${var.hub_deferred_interval_seconds} seconds"
     shared["configuration"].pop("pipelines.trigger.interval")
     assert {k: v for k, v in deferred.items() if k != "name"} == {k: v for k, v in shared.items() if k != "name"}
+    (schema,) = _yaml("resources/hub/schema.yml")["resources"]["schemas"].values()
+    assert (schema["catalog_name"], schema["name"]) == ("${var.catalog}", "${var.hub_schema}")
+    assert _variables()["hub_schema"]["default"] == "hl7_subscriptions"
 
 
-def _variables(bundle: str) -> dict:
-    return _yaml(bundle)["variables"]
-
-
-def test_both_bundles_declare_every_variable_the_hub_definition_uses():
+def test_the_bundle_declares_every_variable_the_hub_definition_uses():
     used = set(re.findall(r"\$\{var\.(\w+)\}", HUB_DEFINITION.read_text()))
-    for bundle in ("databricks.yml", "hub/databricks.yml"):
-        missing = used - set(_variables(bundle))
-        assert not missing, f"{bundle} lacks variables the hub definition uses: {sorted(missing)}"
-
-
-def test_a_team_hub_runs_as_its_own_service_principal_with_its_own_credential_and_schema():
-    bundle = _yaml("hub/databricks.yml")
-    assert bundle["run_as"] == {"service_principal_name": "${var.hub_principal}"}
-    root = bundle["workspace"]["root_path"]
-    assert root.startswith("/Workspace/Users/${workspace.current_user.userName}/"), (
-        "code run as the hub's SP (which reads all of silver) must not be writable by every user (/Workspace/Shared)"
-    )
-    assert "${var.subscription_hub}" in root and "${bundle.target}" in root, "one deployment per hub"
-    assert bundle["permissions"] == [{"level": "CAN_VIEW", "service_principal_name": "${var.hub_principal}"}]
-    assert "../src" in bundle["sync"]["paths"], "the hub's code (its pipeline, hl7rt, the rule checks) is in src/"
-    v = bundle["variables"]
-    assert "default" not in v["subscription_hub"] and "default" not in v["hub_principal"], "a team names its hub"
-    assert v["hub_service_credential"]["default"] == "hub_${var.subscription_hub}_eventhubs"  # infra/uc.sh
-    assert v["hub_schema"]["default"] == "hub_${var.subscription_hub}"  # infra/registry.py creates and grants it
-    for key in ("catalog", "eh_namespace"):
-        assert "default" not in v[key], f"{key}: environment-specific, set per deployment"
+    missing = used - set(_variables())
+    assert not missing, f"databricks.yml lacks variables the hub definition uses: {sorted(missing)}"
 
 
 # Self-service subscriptions: the API compiles every rule as the caller (the Apps proxy forwards its token), so the
@@ -225,11 +194,9 @@ def test_the_api_compiles_as_the_caller_and_anyone_may_open_it():
     for name, var in APP_ENV.items():
         assert env[name] == f"${{var.{var}}}", name
     assert {r["name"] for r in api["resources"]} == {"sql-warehouse", "registry"}, "no credential is an App resource"
-    for bundle in ("databricks.yml", "subscriptions/databricks.yml"):
-        v = _variables(bundle)
-        for var, default in APP_VARS.items():
-            assert v[var]["default"] == default, f"{bundle}: {var}"
-        assert "schema" in v and "subscription_tables" in v
+    v = _variables()
+    for var, default in APP_VARS.items():
+        assert v[var]["default"] == default, var
 
 
 GRANTS_ACCESS = re.compile(r"GRANT\s+ACCESS\s+ON\s+SERVICE\s+CREDENTIAL|grant_credential|SecurableType\.CREDENTIAL",
@@ -238,10 +205,10 @@ GRANTS_ACCESS = re.compile(r"GRANT\s+ACCESS\s+ON\s+SERVICE\s+CREDENTIAL|grant_cr
 
 def test_nothing_grants_the_api_access_to_any_service_credential():
     """Apps mint their own Event Hubs token from their own credential; the App holds ACCESS on none (it would otherwise
-    issue tokens for topics the caller may not read). Terraform/uc.sh grant each app's credential to the app's own
-    service principal, which stays."""
+    issue tokens for topics the caller may not read). The owner's Terraform/uc.sh grant each example app's credential to
+    the app's own service principal, which stays."""
     hits = []
-    for top in ("src", "infra", "subscriptions"):
+    for top in ("src", "infra", "resources"):
         for f in (ROOT / top).rglob("*"):
             if (
                 f.suffix in (".py", ".sql", ".yml", ".yaml", ".ipynb")
@@ -253,7 +220,7 @@ def test_nothing_grants_the_api_access_to_any_service_credential():
 
 
 def test_edp_shared_is_the_same_hub_in_the_registry_terraform_and_the_bundle():
-    assert _variables("databricks.yml")["subscription_hub"]["default"] == "edp_shared"
+    assert _variables()["subscription_hub"]["default"] == "edp_shared"
     assert "'edp_shared'" in (ROOT / "src/registry/registry.sql").read_text(), "the registry seeds the shared hub"
     assert '"edp_shared"' in (ROOT / "infra/azure/variables.tf").read_text()
     assert re.search(r'^SHARED_HUB = "edp_shared"', (ROOT / "infra/registry.py").read_text(), re.M)
@@ -267,6 +234,5 @@ def test_make_starts_and_stops_every_hub():
 def test_the_hub_pipelines_run_with_ansi_on_as_the_sql_editor_does():
     """Without ANSI, CAST('MRN1' AS INT) is NULL: a rule that should fail on data matched nothing (the isolation harness
     on dev, 2026-11-29). With it, the rule fails alone, as the SQL editor would have told the app."""
-    for f in ("hub/resources/subscription_hub.yml", "resources/pipelines/subscription_hub.yml"):
-        for p in yaml.safe_load((ROOT / f).read_text())["resources"]["pipelines"].values():
-            assert p["configuration"]["spark.sql.ansi.enabled"] == "true", f
+    for p in _hubs().values():
+        assert p["configuration"]["spark.sql.ansi.enabled"] == "true"

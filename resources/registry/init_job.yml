@@ -1,0 +1,36 @@
+# The registry's init job: idempotent, run after every deploy (`make deploy`). As the deployer (the registry's owner) it
+# applies src/registry/registry.sql, turns the Lakebase Data API off (the Subscription API is the only way in), seeds
+# the hub's row, lets the Subscription API's service principal act for the apps that register, and prints the admin
+# GRANTs for the subscribers group and the hub's identity. Every value comes from the bundle's variables, on argv; the
+# same script runs locally: uv run python infra/registry.py --target <target>.
+resources:
+  jobs:
+    registry_init:
+      name: hl7rt-${bundle.target}-registry-init
+      max_concurrent_runs: 1
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "3"
+            dependencies:
+              - pg8000==1.31.6
+              - databricks-sdk==0.160.0
+              - sqlglot==30.27.0  # the silver sources' tables, as the API resolves them (src/subscription_api/rules.py)
+      tasks:
+        - task_key: registry
+          environment_key: default
+          spark_python_task:
+            python_file: ${workspace.file_path}/infra/registry.py
+            parameters:
+              - --catalog=${var.catalog}
+              - --schema=${var.schema}
+              - --hub_schema=${var.hub_schema}
+              - --subscription_tables=${var.subscription_tables}
+              - --registry_project=${var.registry_project}
+              - --registry_endpoint=${var.registry_endpoint}
+              - --registry_database=${var.registry_database}
+              - --warehouse_id=${var.warehouse_id}
+              - --subscriber_group=${var.subscriber_group}
+              - --api_app=${var.subscription_api_app}
+              - --hub_credential=${var.hub_service_credential}
+              - --hub=${var.subscription_hub}

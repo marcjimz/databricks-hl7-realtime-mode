@@ -1,0 +1,10 @@
+# The registry database in Unity Catalog, read by the demo's subscriptions dashboard (schema subscription_monitor).
+# Owner's demo: dev only.
+targets:
+  dev:
+    resources:
+      postgres_catalogs:
+        registry_catalog:
+          catalog_id: ${var.registry_catalog}
+          postgres_database: ${var.registry_database}
+          branch: projects/${var.registry_project}/branches/production

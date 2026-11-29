@@ -1,7 +1,5 @@
-"""`make registry` onboards the subscription hubs, against a real PostgreSQL with src/registry/registry.sql applied:
-edp_shared and each team hub of terraform var subscriber_hubs, with the team hub's own login role, so its pipeline
-reads the registry as itself, not as the owner. Apps aren't onboarded: they register themselves through the API, and the
-platform moves one to a team hub with an UPDATE; a hub gone from the config sends its apps back to edp_shared first."""
+"""The registry init seeds the hub's row and sweeps the old direct-access roles, against a real PostgreSQL with
+src/registry/registry.sql applied. Apps aren't onboarded: they register themselves through the API."""
 
 import importlib.util
 from pathlib import Path
@@ -26,8 +24,14 @@ def db(pg):
     conn.close()
 
 
-def _hub(app_id, cap=2000):
-    return {"application_id": app_id, "max_enabled_rules": cap}
+def _config(registry, **overrides):
+    values = {
+        "catalog": "cat", "schema": "hl7_realtime", "hub_schema": "hl7_subscriptions", "project": "p",
+        "endpoint": "projects/p/branches/production/endpoints/primary", "database": "databricks_postgres",
+        "warehouse_id": "wh", "api_app": "hl7-subscriptions-dev", "hub_credential": "cat_eventhubs",
+        "tables": {"silver_orders": "cat.hl7_realtime.silver_orders"},
+    }  # fmt: skip
+    return registry.Config(**{**values, **overrides})
 
 
 def _hubs(db):
@@ -44,55 +48,27 @@ def _member(db, role, of):
     return bool(db.run("SELECT pg_has_role(:r, :g, 'MEMBER')", r=role, g=of)[0][0])
 
 
-def _role_exists(db, role):
-    return bool(db.run("SELECT 1 FROM pg_roles WHERE rolname = :r", r=role))
-
-
-def test_a_team_hub_is_registered_with_its_own_login_and_apps_stay_where_the_registry_put_them(registry, db):
-    """conftest's app-c is on bu_demo (the platform's UPDATE); onboarding the hubs doesn't move any app."""
-    before = _app_hubs(db)
-    registry.onboard_hubs(db, {"bu_demo": _hub("sp-hub", 500)}, "owner", "cat")
-    assert _hubs(db) == {
-        "edp_shared": ("owner", "cat_eventhubs", 2000, True),  # the platform's: runs as the deployer, runs deferred
-        "bu_demo": ("sp-hub", "hub_bu_demo_eventhubs", 500, False),
-    }
-    assert _app_hubs(db) == before == {"app-a": "edp_shared", "app-b": "edp_shared", "app-c": "bu_demo"}
-    assert _member(db, "sp-hub", "hub_bu_demo") and _member(db, "hub_bu_demo", "hub")
-    assert not _member(db, "sp-hub", "subscriber") and not _member(db, "sp-hub", "subscription_service")
-
-
-def test_onboarding_again_changes_nothing(registry, db):
+def test_the_hub_is_seeded_as_the_deployer_and_apps_stay_where_the_registry_put_them(registry, db):
+    """conftest's app-c sits on a team hub (the platform's UPDATE); seeding edp_shared moves no app."""
     before = (_hubs(db), _app_hubs(db))
-    assert registry.onboard_hubs(db, {"bu_demo": _hub("sp-hub", 500)}, "owner", "cat") == [
-        "ok       hub bu_demo runs as sp-hub (hub_bu_demo, hub_bu_demo_eventhubs)"
-    ]
+    registry.seed_hub(db, _config(registry), "owner")
+    assert _hubs(db)["edp_shared"] == ("owner", "cat_eventhubs", 2000, True), "runs as the deployer, runs deferred"
+    assert _app_hubs(db) == before[1] == {"app-a": "edp_shared", "app-b": "edp_shared", "app-c": "bu_demo"}
+    assert {k: v for k, v in _hubs(db).items() if k != "edp_shared"} == {k: v for k, v in before[0].items()
+                                                                          if k != "edp_shared"}  # fmt: skip
+
+
+def test_seeding_again_changes_nothing_but_the_credential_it_is_given(registry, db):
+    registry.seed_hub(db, _config(registry, hub_credential="lab_hub_eh"), "owner")
+    assert _hubs(db)["edp_shared"] == ("owner", "lab_hub_eh", 2000, True), "the target's eh_service_credential"
+    before = (_hubs(db), _app_hubs(db))
+    registry.seed_hub(db, _config(registry, hub_credential="lab_hub_eh"), "owner")
     assert (_hubs(db), _app_hubs(db)) == before
 
 
-def test_a_new_service_principal_for_a_hub_replaces_the_old_one(registry, db):
-    registry.onboard_hubs(db, {"bu_demo": _hub("sp-hub-2", 500)}, "owner", "cat")
-    assert _hubs(db)["bu_demo"][0] == "sp-hub-2"
-    assert _member(db, "sp-hub-2", "hub_bu_demo") and not _member(db, "sp-hub", "hub_bu_demo")
-
-
-def test_edp_shared_writes_with_the_credential_it_is_given(registry, db):
-    """The subscription layer's bundle names edp_shared's credential (its target's eh_service_credential)."""
-    registry.onboard_hubs(db, {"bu_demo": _hub("sp-hub-2", 500)}, "owner", "cat", "lab_hub_eh")
-    assert _hubs(db)["edp_shared"] == ("owner", "lab_hub_eh", 2000, True)
-
-
-def test_a_hub_removed_from_terraform_sends_its_apps_back_to_edp_shared_then_is_deleted(registry, db):
-    done = registry.onboard_hubs(db, {}, "owner", "cat")
-    assert done == ["moved    app app-c to hub edp_shared (hub bu_demo is gone)",
-                    "removed  hub bu_demo (no longer in subscriber_hubs)"]  # fmt: skip
-    assert set(_hubs(db)) == {"edp_shared"}
-    assert _app_hubs(db) == {"app-a": "edp_shared", "app-b": "edp_shared", "app-c": "edp_shared"}
-    assert not _role_exists(db, "hub_bu_demo")
-
-
-def test_the_registry_keeps_the_apps_own_roles_when_the_bootstrap_sweeps_old_ones(registry, db):
-    """The API's register() creates app_<16 hex> roles in `subscriber`; the bootstrap's sweep of the old direct-access
-    roles (SP-named, from the Data API design) spares anything named app_*, so a registered app keeps its role."""
+def test_the_registry_keeps_the_apps_own_roles_when_the_init_sweeps_old_ones(registry, db):
+    """The API's register() creates app_<16 hex> roles in `subscriber`; the init's sweep of the old direct-access roles
+    (SP-named, from the Data API design) spares anything named app_*, so a registered app keeps its role."""
     db.run("SELECT subscription_api.register('sp-registered', 200)")
     (role,) = db.run("SELECT app_role FROM subscription_registry.apps WHERE service_principal = 'sp-registered'")[0]
     assert role.startswith("app_") and len(role) == 20 and _member(db, role, "subscriber")

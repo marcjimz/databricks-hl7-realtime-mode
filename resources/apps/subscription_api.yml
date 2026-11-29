@@ -49,8 +49,8 @@ resources:
           sql_warehouse:
             id: ${var.warehouse_id}
             permission: CAN_USE
-        - name: registry
+        - name: registry  # the bundle's database (resources/registry/lakebase.yml): created before the App
           postgres:
             branch: projects/${var.registry_project}/branches/production
-            database: projects/${var.registry_project}/branches/production/databases/databricks-postgres
+            database: projects/${var.registry_project}/branches/production/databases/${resources.postgres_databases.registry_database.database_id}
             permission: CAN_CONNECT_AND_CREATE
