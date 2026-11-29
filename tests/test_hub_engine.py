@@ -89,7 +89,7 @@ def hubs():
 def subscribe(pg, role, name, where, fields, tier="realtime"):
     conn = pg(role)
     r = conn.run(
-        "SELECT subscription_api.subscribe(:n, :s, :q, :w, CAST(:f AS text[]), NULL, :tier)",
+        "SELECT subscription_api.subscribe(:n, :s, :q, :w, CAST(:f AS text[]), :tier)",
         n=name, s=OBS, q=f"SELECT {', '.join(fields)} FROM {OBS} WHERE {where}", w=where, f=list(fields), tier=tier,
     )[0][0]  # fmt: skip
     conn.close()
