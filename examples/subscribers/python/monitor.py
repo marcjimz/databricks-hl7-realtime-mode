@@ -33,7 +33,7 @@ import notifications  # noqa: E402
 import patient_rules  # noqa: E402
 from hl7_subscriptions_client.api.subscriptions import cancel, get_connection, get_status, put_subscription  # noqa: E402
 from hl7_subscriptions_client.models import One  # noqa: E402
-from subscriber import api_client, duration, exit_with, first_line, settings, sign_in  # noqa: E402
+from subscriber import api_client, duration, exit_with, first_line, settings, sign_in, topic_tokens  # noqa: E402
 
 APPLY_EVERY = 1.0  # seconds: census changes in this window are one edit per rule
 WAIT_SECONDS = 60
@@ -198,7 +198,7 @@ def main(argv: list[str]):
 
     from confluent_kafka import Consumer
 
-    tokens = eventhubs.tokens_for(workspace, connection.credential, connection.token_scope)
+    tokens = topic_tokens(client)  # from the API: no permission on any credential
     group = cfg.get("consumer.group") or f"{cfg.get('databricks.profile') or 'subscriber'}-monitor"
     consumer = Consumer(eventhubs.consumer_config(connection.bootstrap_servers, group, tokens))
     consumer.subscribe([connection.topic])

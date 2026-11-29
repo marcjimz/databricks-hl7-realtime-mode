@@ -45,6 +45,25 @@ def test_both_examples_run_the_same_checks_in_the_same_order():
         assert re.search(r"\b26\b", text) and not re.search(r"\b25\b", text), readme
 
 
+def test_apps_read_their_topic_with_the_apis_token_and_need_no_permission_on_a_credential():
+    """Both examples take the Kafka token from the API (getTopicToken). The only Unity Catalog mint left is the e2e's
+    "Another credential" check, which shows the app's principal is refused one (it has ACCESS on none)."""
+    java = JAVA / "src/main/java/com/databricks/hl7/subscriber"
+    checks = _check_names(PY / "e2e.py")
+    assert checks[3:5] == ["Topic token from the API", "Another credential"]
+    for f, reads in ((PY / "subscriber.py", r"topic_tokens\(client\)"), (PY / "monitor.py", r"topic_tokens\(client\)"),
+                     (PY / "e2e.py", r"eventhubs\.tokens_for\(c\)"), (java / "App.java", r"topicTokens\(api\)"),
+                     (java / "e2e/E2E.java", r"EventHubs\.useApi\(api\)")):  # fmt: skip
+        text = f.read_text()
+        assert re.search(reads, text), f"{f}: reads with the API's token"
+        mints = re.findall(r"\b(?:eventhubs|EventHubs)\.mint\(\s*(?:self\.)?(\w+),\s*(\w+)", text)
+        assert all(arg in ("forbidden_credential", "forbiddenCredential") for _, arg in mints), (
+            f"{f}: a direct Unity Catalog mint only to show another credential is refused"
+        )
+        assert len(mints) == (1 if "e2e" in f.name.lower() else 0), f
+    assert "useCredential" not in (java / "platform/EventHubs.java").read_text()
+
+
 def test_both_examples_take_the_same_identity_setting():
     """A person runs either one only with identity=user: the same key and values (exit 5 and its messages are pinned
     by each example's own tests)."""

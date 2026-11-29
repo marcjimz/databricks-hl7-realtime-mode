@@ -15,8 +15,9 @@ Two things to configure:
 2. **The Subscription API's app name** (a Databricks App, e.g. `hl7-subscriptions-dev`). Its URL changes when the
    workspace is rebuilt, so look it up: `GET $WS/api/2.0/apps/<name>` returns `url` to any caller with CAN_USE on it.
 
-Everything else comes from the API (`GET /api/v1/connection`): the app's topic, the Kafka bootstrap servers, its
-Unity Catalog credential for Event Hubs, the hub that runs its rules, and what it's granted.
+Everything else comes from the API: `GET /api/v1/connection` gives the app's topic, the Kafka bootstrap servers, the
+hub that runs its rules, and what it's granted, and `POST /api/v1/connection/token` gives its Kafka token. The only
+permission an app needs is **CAN USE** on the API's App: none on any Unity Catalog credential.
 - **Onboarding first:** the platform team onboards the app: the sources and columns it may read, and its hub
   (docs/subscriptions.md, "Set up" and "Two ways to subscribe").
 - **Network:** HTTPS to the workspace and the API, and port 9093 to the bootstrap servers.
@@ -34,7 +35,7 @@ TOKEN=$(curl -s -u "$CLIENT_ID:$CLIENT_SECRET" "$WS/oidc/v1/token" \
   -d grant_type=client_credentials -d scope=all-apis | jq -r .access_token)
 API=$(curl -s "$WS/api/2.0/apps/hl7-subscriptions-dev" -H "Authorization: Bearer $TOKEN" | jq -r .url)
 
-# 2. Where to read, and with which credential (once; it doesn't change while the app is onboarded)
+# 2. Where to read (once; it doesn't change while the app is onboarded)
 curl -s "$API/api/v1/connection" -H "Authorization: Bearer $TOKEN"
 #   → {"topic", "bootstrapServers", "credential", "tokenScope", "hub", "sources", "fields"}
 #     hub: the hub that runs its realtime rules (edp_shared, or its team's own); sources/fields: what it's granted
@@ -51,12 +52,14 @@ curl -s "$API/api/v1/subscriptions?wait=25" -H "Authorization: Bearer $TOKEN"
 #   each subscription: state PENDING | PLACED (in the hub's matcher) | ACTIVE (decided a batch) | FAILED | CANCELLED,
 #   and the hub that runs it; heartbeats: [{hub, tier, source, lastBatchAt, batchId, rules}] for the hubs that run yours
 
-# 5. A Kafka token for the topic, issued by Unity Catalog to this service principal only (credential and tokenScope from 2)
-curl -s -X POST "$WS/api/2.1/unity-catalog/temporary-service-credentials" -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"credential_name": "<credential>", "azure_options": {"resources": ["<tokenScope>"]}}'
-#   → {"azure_aad": {"aad_token"}, "expiration_time"}   (refresh before it expires)
+# 5. A Kafka token for the topic, issued by the API from the app's credential: the app needs no permission on it
+curl -s -X POST "$API/api/v1/connection/token" -H "Authorization: Bearer $TOKEN"
+#   → {"token", "expiresAt"}   (ask again a few minutes before expiresAt)
+#   503 TOKEN_UNAVAILABLE: the API can't issue it yet; the message names the GRANT the platform hasn't made
 ```
+
+A principal with ACCESS on the credential may still mint the token itself, with `credential` and `tokenScope` from
+step 2 (`POST $WS/api/2.1/unity-catalog/temporary-service-credentials`); an app doesn't need to.
 
 Test a rule in the SQL editor first, against `<catalog>.sub_<app>.<source>`: it returns the records the app will
 receive. `POST /api/v1/validate` runs every check without applying anything.
@@ -76,14 +79,14 @@ curl -s "$WS/oidc/v1/token" -d grant_type=urn:ietf:params:oauth:grant-type:token
   -d audience="$APP_CLIENT_ID" | jq -r .access_token
 ```
 
-The exchanged token works only for that App: step 5 (the Kafka token) still uses the notebook's own token. The Python
-example does both in a notebook (`examples/subscribers/python/notebook.py`).
+The exchanged token works only for that App, and that's all an app calls: the Kafka token (step 5) is an API call too.
+The Python example does this in a notebook (`examples/subscribers/python/notebook.py`).
 
 ## Reading the topic
 
 Use any Kafka client on the app's topic (`topic` from the connection; each accepted rule's `destination` is the same topic). Settings:
 - `bootstrap.servers`: `bootstrapServers` from the connection
-- `security.protocol`: `SASL_SSL`, with `sasl.mechanism` `OAUTHBEARER` (the token is `aad_token`)
+- `security.protocol`: `SASL_SSL`, with `sasl.mechanism` `OAUTHBEARER` (the token is `token` from step 5)
 - **one stable `group.id` per app**, so it resumes where it stopped
 - `enable.auto.commit`: `false`; commit after handling
 - `metadata.max.age.ms` and `connections.max.idle.ms`: `180000`
@@ -111,7 +114,7 @@ Each message is keyed by patient ID. The value is JSON:
 | 403 | `APP_NOT_ONBOARDED`: the caller (service principal or person) isn't a subscriber app |
 | 422 | Databricks' error class (`UNRESOLVED_COLUMN…`, `PARSE_SYNTAX_ERROR`, …), `SQL_NOT_ALLOWED` (not one filter over one record), `INVALID_NAME`, `DUPLICATE_NAME`, `TEMPLATE_DENIED`, `RULE_LIMIT_REACHED` (the hub's cap, 2,000 rules per tier by default). Nothing applied. |
 | 404 | `NOT_FOUND_OR_INACCESSIBLE`: `DELETE` of a name with no active subscription |
-| 503 | `NOT_CONFIGURED`: `GET /api/v1/connection` before the platform has finished onboarding the app (its topic or credential isn't set) |
+| 503 | `NOT_CONFIGURED`: `GET /api/v1/connection` or `POST /api/v1/connection/token` before the platform has finished onboarding the app (its topic or credential isn't set). `TOKEN_UNAVAILABLE`: `POST /api/v1/connection/token` when the API can't issue the app's token; the message names the missing GRANT. |
 
 ## The example clients
 

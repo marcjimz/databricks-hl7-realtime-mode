@@ -44,8 +44,9 @@ import org.apache.kafka.clients.consumer.KafkaConsumer;
  * </pre>
  *
  * Settings: only databricks.profile (the service principal) and api.app (the Subscription API's Databricks App name;
- * its URL is looked up, so a rebuilt workspace needs no change; api.url overrides it). Its topic, Kafka bootstrap
- * servers, and Unity Catalog credential come from the API (getConnection). They're read from the file (default subscriber.properties,
+ * its URL is looked up, so a rebuilt workspace needs no change; api.url overrides it). Its topic and Kafka bootstrap
+ * servers come from the API (getConnection), and so does its Kafka token (getTopicToken): it needs CAN USE on the API's
+ * App and no permission on any Unity Catalog credential. The settings are read from the file (default subscriber.properties,
  * else the one file in apps/, which `make registry` writes to examples/subscribers/apps; looked up in the current directory,
  * then the app's home and its parent)
  * plus key=value arguments. --e2e runs the end-to-end checks instead.
@@ -132,8 +133,8 @@ public final class App {
                     + " (are the subscription hub pipelines running? make demo dev)");
         }
 
-        // 3. Consume this app's topic with a token Unity Catalog mints from its service credential (no Azure secret here).
-        EventHubs.useCredential(workspace, connection.getCredential(), connection.getTokenScope());
+        // 3. Consume this app's topic with the token the API issues for it (no Azure secret, no permission on a credential).
+        topicTokens(api);
         String group = cfg.getProperty("consumer.group", cfg.getProperty("databricks.profile", "subscriber"));
         try (var consumer = new KafkaConsumer<String, String>(EventHubs.consumer(connection.getBootstrapServers(), group))) {
             consumer.subscribe(List.of(connection.getTopic()));
@@ -142,6 +143,20 @@ public final class App {
                     runFor == null ? Instant.MAX : Instant.now().plus(runFor), () -> healthCheck(api), HEALTH_CHECK_EVERY);
         }
         exit(0, "ran for " + runFor);
+    }
+
+    /**
+     * The API's tokens for this app's topic, with the first in hand before any Kafka client exists: a refusal is this
+     * ERROR line (TOKEN_UNAVAILABLE names the GRANT the platform hasn't made), not a Kafka login failure that hides it.
+     */
+    static EventHubs.Tokens topicTokens(SubscriptionsApi api) {
+        var tokens = EventHubs.useApi(api);
+        try {
+            tokens.get();
+        } catch (EventHubs.Refused e) {
+            exit(e.status() == 403 || e.status() == 503 ? 6 : 3, e.getMessage());
+        }
+        return tokens;
     }
 
     /** While listening: warn (don't stop) if the hub has stopped, or the API can't be reached for a moment. */

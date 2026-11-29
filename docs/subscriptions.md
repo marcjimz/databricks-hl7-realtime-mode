@@ -299,8 +299,8 @@ Each subscriber app is an onboarding step, done once per app. It's scripted, so 
 | 1 | Sign in | the profile (or the job's identity) | a service principal |
 | 2 | Connection from the API | `GET /api/v1/connection` | this app's own topic and credential |
 | 3 | This app's hub | `GET /api/v1/connection` | the hub that runs its realtime rules (`edp_shared` or its team's) |
-| 4 | Own Event Hubs credential | `sub_<app>_eventhubs` | token issued |
-| 5 | Another credential | `<catalog>_eventhubs` (the hub's) | denied (no ACCESS) |
+| 4 | Topic token from the API | `POST /api/v1/connection/token` | token issued (no permission on the credential) |
+| 5 | Another credential | `<catalog>_eventhubs` (the hub's), minted straight from Unity Catalog | denied (no ACCESS) |
 | 6 | Read a hub that isn't this app's | a silver topic | not authorized |
 | 7 | Write to its own hub (forge a notification) | `<catalog>.subscribers.<app>` | not authorized (Receiver only) |
 | 8 | Skip the API | the registry's old Data API URL | not available |

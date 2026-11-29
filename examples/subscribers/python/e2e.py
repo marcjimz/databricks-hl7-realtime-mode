@@ -95,23 +95,25 @@ class E2E:
         if not self.signed_in(self.workspace.current_user.me().user_name):
             return
 
-        # Isolation on Event Hubs and the registry: only this app's own credential and hub, read-only; no way around.
+        # Isolation on Event Hubs and the registry: only this app's own topic, read-only, with the token the API issues
+        # (no permission on any credential); no way around.
         own = self.setting("e2e.own_topic")
         self.record("Connection from the API", "GET /api/v1/connection", "this app's own topic and credential",
                     f"{conn.topic} via {conn.credential} @ {conn.bootstrap_servers}",
                     (own is None or own == conn.topic) and bool(conn.credential))  # fmt: skip
         self.record("This app's hub", "GET /api/v1/connection", "the hub that runs its realtime rules",
                     conn.hub or "none", bool(conn.hub))  # fmt: skip
-        scope = conn.token_scope
-        self.record("Own Event Hubs credential", conn.credential, "token issued",
-                    attempt(lambda: "token, expires " + iso(eventhubs.mint(self.workspace, conn.credential, scope)[1])),
+        self.tokens = eventhubs.tokens_for(c)  # every Kafka client below reads with the API's token
+        self.record("Topic token from the API", "POST /api/v1/connection/token",
+                    "token issued (no permission on the credential)",
+                    attempt(lambda: "token, expires " + iso(self.tokens.get()[1])),
                     lambda s: s.startswith("token"))  # fmt: skip
         forbidden_credential = self.setting("e2e.forbidden_credential")
-        if forbidden_credential:
+        if forbidden_credential:  # straight from Unity Catalog, as this app's principal: it has ACCESS on none
             self.record("Another credential", forbidden_credential, "denied (no ACCESS)",
-                        attempt(lambda: eventhubs.mint(self.workspace, forbidden_credential, scope) and "token issued"),
+                        attempt(lambda: eventhubs.mint(self.workspace, forbidden_credential, conn.token_scope)
+                                and "token issued"),
                         lambda s: "ACCESS" in s or "PERMISSION_DENIED" in s or "does not have" in s)  # fmt: skip
-        self.tokens = eventhubs.tokens_for(self.workspace, conn.credential, scope)
         forbidden_topic = self.setting("e2e.forbidden_topic")
         if forbidden_topic:
             self.record("Read a hub that isn't this app's", forbidden_topic, "not authorized",

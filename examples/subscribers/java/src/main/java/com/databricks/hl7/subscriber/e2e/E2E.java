@@ -158,7 +158,8 @@ public final class E2E {
     private void all() throws Exception {
         if (!signedIn(workspace.currentUser().me(new MeRequest()).getUserName())) return;
 
-        // Isolation on Event Hubs and the registry: only this app's own credential and hub, read-only; no way around the API.
+        // Isolation on Event Hubs and the registry: only this app's own topic, read-only, with the token the API issues
+        // (no permission on any credential); no way around the API.
         String own = setting("e2e.own_topic");
         record("Connection from the API", "GET /api/v1/connection", "this app's own topic and credential",
                 connection.getTopic() + " via " + connection.getCredential() + " @ " + connection.getBootstrapServers(),
@@ -167,17 +168,17 @@ public final class E2E {
         record("This app's hub", "GET /api/v1/connection", "the hub that runs its realtime rules",
                 hub == null || hub.isBlank() ? "none" : hub, hub != null && !hub.isBlank());
         String bootstrap = connection.getBootstrapServers(), scope = connection.getTokenScope();
-        record("Own Event Hubs credential", connection.getCredential(), "token issued", attempt(() ->
-                "token, expires " + EventHubs.mint(workspace, connection.getCredential(), scope).expiresAt()),
-                s -> s.startsWith("token"));
+        EventHubs.Tokens tokens = EventHubs.useApi(api);  // every Kafka client below reads with the API's token
+        record("Topic token from the API", "POST /api/v1/connection/token",
+                "token issued (no permission on the credential)",
+                attempt(() -> "token, expires " + tokens.get().expiresAt()), s -> s.startsWith("token"));
         String forbiddenCredential = setting("e2e.forbidden_credential");
-        if (forbiddenCredential != null) {
+        if (forbiddenCredential != null) {  // straight from Unity Catalog, as this app's principal: it has ACCESS on none
             record("Another credential", forbiddenCredential, "denied (no ACCESS)", attempt(() -> {
                 EventHubs.mint(workspace, forbiddenCredential, scope);
                 return "token issued";
             }), s -> s.contains("ACCESS") || s.contains("PERMISSION_DENIED") || s.contains("does not have"));
         }
-        EventHubs.useCredential(workspace, connection.getCredential(), scope);
         String forbiddenTopic = setting("e2e.forbidden_topic");
         if (forbiddenTopic != null) {
             record("Read a hub that isn't this app's", forbiddenTopic, "not authorized", readOnce(forbiddenTopic, bootstrap),

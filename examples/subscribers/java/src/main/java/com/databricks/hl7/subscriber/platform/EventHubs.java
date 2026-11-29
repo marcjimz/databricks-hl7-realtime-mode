@@ -1,11 +1,17 @@
 package com.databricks.hl7.subscriber.platform;
 
+import com.databricks.hl7.subscriber.api.Api;
+import com.databricks.hl7.subscriber.api.SubscriptionsApi;
+import com.databricks.hl7.subscriber.api.client.ApiException;
+import com.databricks.hl7.subscriber.api.model.Refusal;
+import com.databricks.hl7.subscriber.api.model.TopicToken;
 import com.databricks.sdk.WorkspaceClient;
 import com.databricks.sdk.service.catalog.GenerateTemporaryServiceCredentialAzureOptions;
 import com.databricks.sdk.service.catalog.GenerateTemporaryServiceCredentialRequest;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -20,9 +26,10 @@ import org.apache.kafka.common.security.oauthbearer.OAuthBearerToken;
 import org.apache.kafka.common.security.oauthbearer.OAuthBearerTokenCallback;
 
 /**
- * Reading this app's own Event Hub with no Azure secret. Unity Catalog mints a short-lived Entra token from the app's
- * service credential (sub_&lt;app&gt;_eventhubs; ACCESS for this app's SP only, Data Receiver on this app's hub only),
- * Kafka gets it through the OAUTHBEARER callback, and the consumer follows Microsoft's Event Hubs client guidance.
+ * Reading this app's own Event Hub with no Azure secret and no permission on any credential. The Subscription API
+ * issues a short-lived Entra token for the app's topic (getTopicToken: from the app's service credential
+ * sub_&lt;app&gt;_eventhubs, whose identity has Data Receiver on this app's hub only), Kafka gets it through the
+ * OAUTHBEARER callback, and the consumer follows Microsoft's Event Hubs client guidance.
  */
 public final class EventHubs {
     private EventHubs() { }
@@ -47,7 +54,7 @@ public final class EventHubs {
             if (current == null || clock.instant().isAfter(current.expiresAt().minus(REFRESH_MARGIN))) {
                 Token t = fetch.get();
                 if (t == null || t.value() == null || t.value().isBlank()) {
-                    throw new IllegalStateException("Unity Catalog returned no Event Hubs token");
+                    throw new IllegalStateException("the Subscription API returned no Event Hubs token");
                 }
                 current = t;
             }
@@ -55,20 +62,53 @@ public final class EventHubs {
         }
     }
 
+    /** The Subscription API didn't issue a token: its HTTP status and the contract's {code, message}. */
+    public static final class Refused extends IllegalStateException {
+        private final int status;
+        private final String code;
+
+        Refused(int status, Refusal problem) {
+            super(problem.getCode() + ": " + problem.getMessage());
+            this.status = status;
+            this.code = problem.getCode();
+        }
+
+        public int status() { return status; }
+        public String code() { return code; }
+    }
+
     /**
-     * One token from Unity Catalog for `scope`; PERMISSION_DENIED unless this identity has ACCESS on `credential`. Both
-     * come from the Subscription API (getConnection).
+     * One token for this app's topic from the Subscription API, which issues it from the app's credential. A refusal is
+     * {@link Refused}, e.g. 503 TOKEN_UNAVAILABLE, whose message names the GRANT the platform hasn't made.
+     */
+    public static Token fromApi(SubscriptionsApi api) {
+        try {
+            TopicToken t = api.getTopicToken();
+            return new Token(t.getToken(), OffsetDateTime.parse(t.getExpiresAt()).toInstant());
+        } catch (ApiException e) {
+            throw new Refused(e.getCode(), Api.problem(e));
+        }
+    }
+
+    /**
+     * Use the API's tokens in every Kafka client this process creates: asked for again REFRESH_MARGIN before they
+     * expire. Returns them, so the first can be fetched before any Kafka client exists.
+     */
+    public static Tokens useApi(SubscriptionsApi api) {
+        var tokens = new Tokens(() -> fromApi(api), Clock.systemUTC());
+        Handler.tokens = tokens;
+        return tokens;
+    }
+
+    /**
+     * One token straight from Unity Catalog: PERMISSION_DENIED unless this identity has ACCESS on `credential`. An app
+     * has none (the API issues its token), so only the E2E calls this, to show that.
      */
     public static Token mint(WorkspaceClient workspace, String credential, String scope) {
         var c = workspace.credentials().generateTemporaryServiceCredential(new GenerateTemporaryServiceCredentialRequest()
                 .setCredentialName(credential)
                 .setAzureOptions(new GenerateTemporaryServiceCredentialAzureOptions().setResources(List.of(scope))));
         return new Token(c.getAzureAad().getAadToken(), Instant.ofEpochMilli(c.getExpirationTime()));
-    }
-
-    /** Use tokens for `credential` in every Kafka client this process creates. */
-    public static void useCredential(WorkspaceClient workspace, String credential, String scope) {
-        Handler.tokens = new Tokens(() -> mint(workspace, credential, scope), Clock.systemUTC());
     }
 
     /** Kafka consumer settings: Entra OAUTHBEARER (no keys) plus Microsoft's Event Hubs client guidance. */
@@ -123,7 +163,13 @@ public final class EventHubs {
                 if (!(callback instanceof OAuthBearerTokenCallback c)) throw new UnsupportedCallbackException(callback);
                 Tokens source = tokens;
                 if (source == null) throw new IllegalStateException("No Event Hubs token source registered");
-                Token t = source.get();
+                Token t;
+                try {
+                    t = source.get();
+                } catch (Refused e) {
+                    c.error(e.code(), e.getMessage(), null);  // Kafka's login then fails with the API's reason
+                    continue;
+                }
                 c.token(new Bearer(t.value(), t.expiresAt().toEpochMilli()));
             }
         }
