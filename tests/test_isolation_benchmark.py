@@ -236,15 +236,19 @@ def test_the_heartbeat_gap_is_bounded():
     assert by(iso.verdict("churn", window(), window(gap=None), None, APPS))["largest gap between batches"] is False
 
 
-def test_the_broken_apps_rows_must_drain_in_order_once_when_its_topic_is_back():
-    name = f"{iso.BROKEN}'s parked rows drained in order, once"
+def test_the_broken_apps_rows_must_drain_once_and_completely_when_its_topic_is_back():
+    """source_ts regressions on the topic are reported, not judged: rows within a batch aren't time-sorted, so healthy
+    topics show them too (dev, 2026-11-29: 4 per window, 365 under churn, with no circuit opened)."""
+    name = f"{iso.BROKEN}'s parked rows drained once, completely"
     good = {"notifications": 500, "duplicates": 0, "order_violations": 0}
     rows = iso.verdict("dead-topic", window(), window(), window(broken=good), APPS)
     assert by(rows)[name]
     dup = iso.verdict("dead-topic", window(), window(), window(broken={**good, "duplicates": 1}), APPS)
     assert by(dup)[name] is False
-    disorder = iso.verdict("churn+dead-topic", window(), window(), window(broken={**good, "order_violations": 2}), APPS)
-    assert by(disorder)[name] is False
+    disorder = iso.verdict("churn+dead-topic", window(), window(), window(broken={**good, "order_violations": 8}), APPS)
+    assert by(disorder)[name] is True, "source_ts order isn't the production order"
+    row = next(r for r in disorder if r["criterion"] == name)
+    assert row["injection"]["order_violations"] == 8 and "healthy_order_violations" in row["injection"]
     left = iso.verdict("dead-topic", window(), window(), window(broken=good, pending={ROLE[iso.BROKEN]: 1}), APPS)
     assert by(left)[name] is False
     assert name not in by(iso.verdict("churn", window(), window(), window(broken=good), APPS)), "no topic was deleted"

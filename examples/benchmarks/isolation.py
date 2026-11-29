@@ -43,6 +43,7 @@ latencies compare one window with another, never with the silver path's absolute
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import random
@@ -300,11 +301,17 @@ def verdict(scenario: str, baseline: dict, injection: dict, recovery: dict | Non
         "pass": gap is not None and gap <= GAP_BOUND_S})  # fmt: skip
 
     if may_open and recovery is not None:
-        br = recovery.get("broken") or {}
-        once = br.get("duplicates") == 0 and br.get("order_violations") == 0 and not left.get(BROKEN)
-        out.append({"criterion": f"{BROKEN}'s parked rows drained in order, once", "baseline": None,
-                    "injection": {k: br.get(k) for k in ("notifications", "duplicates", "order_violations")},
-                    "bar": "0 duplicates, 0 order violations, nothing left parked", "pass": bool(once)})  # fmt: skip
+        # Drained once and completely: 0 duplicates, nothing left parked. source_ts order on the topic isn't the
+        # production order (healthy topics show a few regressions per window, hundreds under churn: rows within a
+        # batch aren't time-sorted), so the broken topic's regressions are reported next to the healthy topics', not
+        # judged; the drainer's seq order is proven in tests/test_delivery.py.
+        br, hv = recovery.get("broken") or {}, (recovery.get("healthy") or {}).get("order_violations")
+        once = br.get("duplicates") == 0 and not left.get(BROKEN)
+        out.append({"criterion": f"{BROKEN}'s parked rows drained once, completely", "baseline": None,
+                    "injection": {**{k: br.get(k) for k in ("notifications", "duplicates", "order_violations")},
+                                  "healthy_order_violations": hv},
+                    "bar": "0 duplicates, nothing left parked (source_ts regressions reported)",
+                    "pass": bool(once)})  # fmt: skip
     return out
 
 
@@ -455,9 +462,10 @@ class Registry:
 
     def close(self):
         for role in list(self.granted):
-            if self.db.run("SELECT 1 FROM pg_roles WHERE rolname = :r", r=role):
-                self.db.run(f'REVOKE "{role}" FROM "{self.me}"')
-        self.db.close()
+            if self.query("SELECT 1 FROM pg_roles WHERE rolname = :r", r=role):
+                self.query(f'REVOKE "{role}" FROM "{self.me}"')
+        with contextlib.suppress(Exception):  # already gone (Lakebase closed it, or the laptop slept)
+            self.db.close()
 
 
 def _num(x):
