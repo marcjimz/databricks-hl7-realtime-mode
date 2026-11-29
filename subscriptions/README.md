@@ -1,246 +1,104 @@
-# The subscription layer on its own, in a workspace that already has its data
+# Subscriptions on your own table: deploy, subscribe, operate
 
-This folder deploys only the subscription layer:
-
-- the Lakebase registry;
-- the Subscription API (a Databricks App);
-- the `edp_shared` subscription hub.
-
-It sits over a streaming table you already have, such as an Epic JSON `epic_realtime` table. **It creates no
-infrastructure:** no Terraform, no Azure resources. The Event Hubs namespace, the topics, and the Unity Catalog service
-credentials already exist; you only name them. Nothing else from this repo is deployed: no Real-Time Mode pipelines and
-no generators.
-
-Everything runs inside the workspace, from a Git folder of this repo: notebooks, plus the bundle deployed from the Git
-folder's Deployments panel. Your environment's values (host, catalog, tables, credentials, people) live in one
-gitignored file, so they never reach git.
+Apps subscribe to records of a streaming table you already have (such as an Epic `epic_realtime` table) with Databricks
+SQL, and receive matches on their own Event Hub within seconds. This folder deploys the three parts that make it work
+and nothing else: the **Subscription API** (a Databricks App), the **hub** (a serverless pipeline that matches rules
+and delivers), and the **registry** (Lakebase). It creates no Event Hubs, topics, credentials, or Terraform; your
+environment's values live in one gitignored file.
 
 ```
-your streaming table  <catalog>.<schema>.epic_realtime
-        │  read as a stream (appends only)
-        ▼
-edp_shared hub ──── each app's rules ──── Lakebase registry ◄── Subscription API (App) ◄── apps register SQL rules
-(serverless pipeline, micro-batch)                                    ▲
-        │  a match = one notification                                 │ GET /connection, PUT /subscriptions, GET ?wait
-        ▼                                                             │
-each app's own Event Hub (topic) ──────────────► the app (a notebook, the Python or Java example)
+                      hl7-subscribers (group): SELECT on the table, CAN USE on the App + warehouse
+app (SP or you) ──── PUT /subscriptions {destination, rules} ───► Subscription API (App) ── compiles the rule AS YOU
+   │                                                                      │ (DESCRIBE QUERY on the warehouse)
+   │  reads its own topic with ITS credential                     registry (Lakebase): rules, status
+   ▼                                                                      ▼
+your topic (Event Hub) ◄── one notification per match ── hub (pipeline) ◄── your table, read as a stream
 ```
 
-An app writes rules in Databricks SQL against its own view of the table, for example:
+**Who may subscribe is decided by Unity Catalog, not by this repo.** The API compiles every rule as the caller, so a
+caller can subscribe to exactly what it can `SELECT`. There is no onboarding step: the first declare registers the app.
 
-```sql
-SELECT patient_id, msg_type FROM epic_realtime WHERE msg_type LIKE 'ADT^A04%'
-```
+## Prerequisites
 
-The API compiles the rule with Databricks and stores it. The hub applies it at its next micro-batch, with no redeploy.
-Each match lands on the app's own topic, carrying only the fields its rule selects. The contract (API, notification,
-errors) is the same as everywhere else in this repo: [docs/integration.md](../docs/integration.md).
+1. **A group, `hl7-subscribers`** (your admin creates it once): `SELECT` on the source table and `USE CATALOG` /
+   `USE SCHEMA` on its parents; `CAN USE` on the SQL warehouse (serverless); the `databricks-sql-access` entitlement.
+   The bundle gives the group `CAN USE` on the App. Every workspace user may open the App (`app_viewers: users`): its
+   Swagger page is the developer guide, and it can't do anything for a caller without `SELECT`.
+2. **Per app:** add its service principal (or you, for a notebook) to the group; give it `ACCESS` on its own UC service
+   credential, whose identity has *Event Hubs Data Receiver* on the app's own topic only.
+3. **Platform, once:** whoever deploys the hub needs `SELECT` on the table, `ACCESS` on the hub's UC service credential
+   (*Data Sender* on the subscriber topics), the right to create a Lakebase project and an App, and `CAN MANAGE` on the
+   warehouse (adding it to the App needs it). Serverless compute, Lakebase, Databricks Apps, and PyPI reachable.
 
-## What runs, and as whom
+`subscriptions/preflight` checks all of this for you (read-only, no row values).
 
-| What | Runs as | Uses |
+## Deploy (from a Git folder of this repo, in the workspace)
+
+1. **Configure.** Copy `subscriptions/target.example.yml` to `subscriptions/targets/<env>.yml` (gitignored) and fill it:
+   the host, the catalog, `subscription_tables` (your table's full name; rules say `FROM <table name>`), the Event Hubs
+   namespace and the hub's credential, the warehouse, the group. Run `subscriptions/preflight` on serverless: its
+   verdict suggests the row-ID and timestamp settings.
+2. **Deploy the bundle.** Open `subscriptions/databricks.yml` → Deployments → target `<env>` → Deploy. It creates the App
+   (with `user_api_scopes: [sql]` and `CAN USE` for the viewers group) and the hub pipeline. Then start the App.
+3. **Set up the registry.** `subscriptions/setup` (target widget): cell 2 before the deploy (Lakebase project, registry
+   schema, hub schema), cell 4 after it (the App's registry role, and the admin GRANTs printed as copy-paste SQL). The
+   Status cell shows the App and the pipeline RUNNING and the hub's heartbeat.
+
+## Subscribe
+
+- **From a notebook, as yourself:** open `examples/subscribers/python/notebook` on serverless (environment 4), set
+  `api_app`, `destination_topic`, `destination_credential`, `source`, edit `RULES`, Run all. It declares, waits for
+  READY, prints each notification for `seconds`, and its last cell cancels your rules.
+- **From an application:** open the App's URL. The Swagger page is the guide: four calls, with `curl`. The same client
+  in Python and Java is under `examples/subscribers/`; its settings are `api.app`, `destination.topic`,
+  `destination.credential`.
+- **Try a rule first** in the SQL editor, as yourself, against the table: it returns what you'll receive.
+
+## Verify
+
+- `GET /api/v1/connection` as the caller: `access` is `ok` for your source, `registered` true after the first declare.
+- `uv run python examples/subscribers/python/subscriber.py --e2e` (or the Java jar): 26 live checks, including the
+  refusals (another app's topic, a table you can't read, another credential).
+- `setup` → Status: hub heartbeat a few seconds old; `GET ?wait` answers READY.
+
+## Operate
+
+- **Change rules:** declare again; unchanged rules keep their revision. Edit → ACTIVE takes a few seconds.
+- **Change an app's topic:** declare `{"subscriptions": []}`, then declare with the new destination.
+- **Remove an app:** take it out of the group. Its next status call disables its rules (`ACCESS_REVOKED`); or cancel
+  them for it with `DELETE` as the platform.
+- **Quotas:** 200 enabled rules per app (`app_rule_quota`), 2,000 per hub.
+- **Stop:** `setup` → set `stop` to `yes` → Stop everything (the pipeline and the App). Redeploy or start to resume;
+  the hub resumes from its checkpoint and never re-sends what it delivered.
+- **Latency:** the table's commit delay plus the hub's micro-batch. Measured on dev over an Epic table that commits
+  every 4 s: p50 6.9 s, p99 7.9 s from `_ingested_at` to the app's topic, 0 duplicates.
+
+## One app can't disturb another
+
+| Guarantee | How | Proven by |
 |---|---|---|
-| **The Subscription API** (a Databricks App) | the App's own service principal, created with the App | the registry (Lakebase, an App resource), a SQL warehouse to compile rules (an App resource), SELECT on the apps' views, and **ACCESS on each app's service credential**, to issue the app its topic token (setup grants both) |
-| **The hub** (`hl7rt-<target>-hub-edp_shared`, a serverless pipeline) | whoever deploys the bundle (you, in phase 1) | SELECT on your table; the registry (as its owner); ACCESS on the hub's service credential, to send to the apps' topics |
-| **An app** (a notebook, or the Python or Java example) | its principal: you in phase 1, a service principal later | **CAN USE on the App, and nothing else.** It reads its topic with the token the API issues |
+| A rule that fails on data fails alone | the hub removes it and reports `FAILED`; the batch is re-read without it | `tests/test_hub_engine.py`, harness scenario `bad-rule` |
+| A dead or slow topic parks only its app | a batch waits at most 2 s for any app; what hasn't acked is parked in `pending` and drained in order, once, when the topic answers | `tests/test_delivery.py` (production timings), harness `dead-topic`, `slow-consumer` |
+| An app sees only its own rules and status | a Lakebase role per app, row-level security, the API acts as the caller's role | `tests/test_registry.py` |
+| An app reads only its own topic | its credential's identity has Receiver on that topic only; the API never touches credentials | e2e checks 5 and 7 |
+| A caller subscribes only to what it can read | Databricks compiles each rule as the caller; access is re-checked on status calls | `tests/test_subscription_api.py`, e2e check 10 |
+| Edit storms don't slow the others | rules are placed when they change, never per batch | harness `churn` |
 
-- **The caller.** The API knows who's calling from the Apps proxy, which signs every request in with the caller's own
-  Databricks identity. No secrets are involved.
-- **The registry.** An app never touches the registry or the table: the API is the only way in.
-- **Reading.** The API issues each app a short-lived token from that app's own UC service credential (`POST
-  /api/v1/connection/token`), whose managed identity has Receiver on that app's topic only. Apps need no permission on
-  any credential.
-
-**Cost while running.**
-
-| Resource | What it is | Cost |
-|---|---|---|
-| the hub pipeline | continuous serverless (PREVIEW channel), one flow per source table | about $3.80/h, flat in apps and rules |
-| the App (`subscription_api_app`) | FastAPI; 1 instance is enough for a test | App compute, per instance |
-| a Lakebase project (`registry_project`) | the registry: rules, status, the hub's state | small; it suspends after 5 idle minutes |
-| `<catalog>.sub_<app>` schemas and `<catalog>.<hub_schema>` | each app's views over the table (its granted columns); the pipeline's target (no tables) | none |
-
-Stop the pipeline and the App when you're not testing (Step 7). Rules and status stay in the registry. Rules run on
-the realtime tier: the deferred tier's pipeline isn't deployed here.
-
-## Requirements (check these first)
-
-The preflight notebook (Step 1) checks most of them for you.
-
-**Workspace**
-
-- [ ] Serverless compute for notebooks, jobs, and pipelines.
-- [ ] Lakebase Autoscaling. A feature available in a region isn't always on for every workspace there; the preflight
-  tries it.
-- [ ] Databricks Apps.
-- [ ] A SQL warehouse (serverless is fine). The API compiles each rule on it with `DESCRIBE QUERY`.
-- [ ] PyPI reachable from serverless (or a mirror). The App, the hub, and the notebooks install their Python packages
-  from it.
-
-**You (phase 1: you deploy, own the registry, run the hub, and are the first subscriber)**
-
-- [ ] SELECT on the source table, and USE on its catalog and schema.
-- [ ] CREATE SCHEMA on the catalog where the subscription objects go (`catalog`), or ask for the schemas
-  `sub_<app>` and `<hub_schema>` to be created for you.
-- [ ] Permission to create a Lakebase project and a Databricks App.
-- [ ] CAN MANAGE on the SQL warehouse. Adding a warehouse to an App needs it; the App itself gets CAN USE.
-- [ ] ACCESS on the hub's UC service credential (to send).
-- [ ] The right to grant ACCESS on each app's service credential (its owner, MANAGE on it, or a metastore admin), so
-  setup can grant it to the App. Without it, setup prints the exact `GRANT ACCESS ON SERVICE CREDENTIAL ...` for your
-  admin to run.
-
-**Already in place (nothing to create; you name them in Step 2)**
-
-Access is Entra ID through Unity Catalog service credentials (Kafka OAUTHBEARER on port 9093), with no keys or
-connection strings.
-
-- [ ] An Event Hubs namespace, and one Event Hub (topic) per subscriber app.
-- [ ] The hub's UC service credential (`eh_service_credential`). Its managed identity has **Azure Event Hubs Data
-  Sender** on the app topics, and you have ACCESS on it.
-- [ ] Each app's UC service credential. Its managed identity has **Azure Event Hubs Data Receiver** on that app's topic
-  only. Nobody but the Subscription API's service principal needs ACCESS on it (setup grants that).
-  For a first test, one credential with both roles on one topic is fine. Split them before more than one app
-  subscribes: an app's credential is what keeps it from reading another app's topic.
-- [ ] Network: serverless reaches `<namespace>.servicebus.windows.net:9093`. The preflight tests it.
-
-## Step 1. Preflight (read-only)
-
-1. In the workspace, create a Git folder from this repository: Workspace → Create → Git folder. Use this branch.
-2. Open `subscriptions/preflight` on serverless.
-3. Set `source_table`, for example `<catalog>.<schema>.epic_realtime`. Optionally set the Event Hubs namespace and a
-   service credential, to test the network path and your ACCESS.
-4. Run all.
-
-It prints PASS, WARN, or FAIL per check, then a summary table and a JSON block. It prints no row values: only schema,
-metadata, counts, rates, null percentages, and (optionally) the count per `msg_type` code.
-
-The **verdict** at the bottom suggests the three values the hub needs from the table (Step 2):
-
-| Value | What the hub uses it for | Typical |
-|---|---|---|
-| `subscription_table_offset` | a stable 64-bit ID per row. Notification IDs derive from it, so a retried batch, or a row the source replays, sends the same ID and apps drop the repeat | `xxhash64(msg_id)`: a hash of a column that's unique per row, or an integer ID column as is |
-| `subscription_table_partition` | an integer that, with the offset, identifies a row | `0` |
-| `subscription_table_ts` | the row's time, sent as each notification's `source_ts` | `_ingested_at` |
-
-## Step 2. Configure: one target file
-
-Copy `subscriptions/target.example.yml` to `subscriptions/targets/<env>.yml`. In a Git folder: right-click →
-Duplicate, then move it. `targets/` is gitignored, so this file stays in your Git folder and is never committed.
-
-Fill it in from the preflight's output. Every value is commented in the example. The ones you always set:
-
-| Variable | What |
-|---|---|
-| `workspace.host` | this workspace's URL |
-| `catalog` | where the subscription objects go: the `sub_<app>` view schemas and the hub's schema |
-| `subscription_tables` | the source table(s), comma-separated FQNs. A rule names a table by its last part: `FROM epic_realtime` |
-| `subscription_table_offset`, `_partition`, `_ts` | from the preflight's verdict |
-| `eh_namespace` | the Event Hubs namespace name (without `.servicebus.windows.net`) |
-| `eh_service_credential` | the hub's UC service credential (Sender on the app topics) |
-| `registry_project`, `subscription_api_app` | the Lakebase project and the App's name |
-| `warehouse` | the SQL warehouse's name |
-| `subscriber_apps` | who may subscribe, to what (below) |
-
-Each subscriber app is an entry in `subscriber_apps`:
-
-```yaml
-subscriber_apps:
-  notebook-test:
-    principal: you@example.com           # phase 1: your email. Later: the app's service principal (application ID)
-    topic: <catalog>.subscribers.notebook-test   # its Event Hub
-    eventhubs_credential: <credential>   # Receiver on that topic; setup grants the App ACCESS on it
-    sources: [epic_realtime]
-    fields: [patient_id, msg_type, patient_point_of_care]   # the columns its rules may select or filter on; ["*"] = all
-```
-
-An app can filter and select only its `fields`: filtering on a column is reading it. The API refuses anything else
-with Databricks' own error (`UNRESOLVED_COLUMN`).
-
-## Step 3. Set up the registry (before the first deploy)
-
-Open `subscriptions/setup`, set `target` to `<env>`, and run **1. Your target** and **2. Before you deploy the
-bundle**. This:
-
-- creates the Lakebase project and the registry schema;
-- seeds `edp_shared`;
-- onboards each app: its registry role, its row, and its views `<catalog>.sub_<app>.<table>` over the granted columns;
-- creates the hub's schema.
-
-It's idempotent: run it again whenever you change the target file.
-
-## Step 4. Deploy the bundle (from the Git folder)
-
-1. Open `subscriptions/databricks.yml`.
-2. **Deployments** panel → target `<env>` → **Deploy**. This creates the App and the hub pipeline; the pipeline
-   start on their own.
-3. Start the App: in the Deployments panel, run `subscription_api`, or open the App and click Deploy. Wait until it's
-   Running.
-
-## Step 5. Grant the App (after the deploy)
-
-In `subscriptions/setup`, run **4. After you deploy the bundle and start the App**. It grants the App's service
-principal its registry role and SELECT on the apps' views, and gives each app's principal CAN USE on the App. Then run
-**Status**: the App and the pipeline should be RUNNING, and the hub beating (heartbeats a few seconds old).
-
-## Step 6. Subscribe from a notebook, as yourself
-
-1. Open `examples/subscribers/python/notebook` on serverless, with environment version 2 or later (4 recommended): its
-   API client needs Python 3.11+.
-2. Set `api_app` (the App's name). Edit `RULES` if you like: one rule per name, written against your view.
-3. Run all. It:
-   - installs its packages;
-   - declares your rules (the API compiles each one, or prints Databricks' error);
-   - waits until the hub runs them (READY);
-   - prints each notification as it arrives, for `seconds`.
-4. The last cell cancels your rules.
-
-Try a rule in the SQL editor first, against your own view (`SELECT ... FROM <catalog>.sub_notebook_test.epic_realtime
-WHERE ...`): it returns the records the hub will deliver.
-
-From a notebook, the example exchanges the notebook's token for one the App accepts (a Databricks App takes OAuth
-tokens with its own audience). Reading the topic uses a token Unity Catalog issues from your app's service credential.
-
-## Is it working?
-
-- **The notebook** prints `READY`, then `notification ...` lines. A rule edit prints `ACTIVE` within seconds.
-- **The hub:** the pipeline RUNNING, with no WARN or ERROR in its event log.
-- **The registry:** `setup` → **Status** shows heartbeats per hub and tier.
-- **Latency:** delivery time is the table's commit delay plus the hub's micro-batch. Measured on dev
-  (2026-11-28) over an Epic table that commits every 4 s: p50 6.9 s, p99 7.9 s from each row's `_ingested_at` to its
-  app's topic, 0 duplicates. Each notification's `source_ts` against the topic's broker timestamp is that figure.
-
-## Moving to service principals
-
-Phase 1 runs everything as you. To give an app its own identity:
-
-| Principal | Needs | Doesn't need |
-|---|---|---|
-| each app's service principal | CAN USE on the API App (setup grants it); its own topic | Lakebase, the tables, or any credential: the API is the only way in |
-| the API App's service principal | created with the App; setup grants it the registry, the views, and ACCESS on each app's credential | the source table: the views carry the owner's rights |
-| the hub (today: the deployer) | SELECT on the source table; ACCESS on the Sender credential; the registry | — |
-
-Change the app's `principal` to the service principal's application ID, rerun **2.** and **4.** in `setup`, and run
-the app as that service principal. The Python and Java examples (`examples/subscribers/`) sign in with its OAuth M2M
-profile. Its rules, topic, and status carry over. Revoke your own grants by hand.
-
-## Step 7. Stop it
-
-`subscriptions/setup` → set the **stop** widget to `yes` and run **Stop everything**: it stops the pipeline and the
-App. (Run all never stops anything.) Deploying again, or starting the
-pipelines and the App, resumes. The hub resumes from its checkpoint, so it never re-sends what it already delivered.
+Harness: `examples/benchmarks/isolation.py` (40 apps × 40 rules over the table, with each failure injected while
+healthy apps are measured). Results: `docs/SCALABILITY.md`, "Isolation harness".
 
 ## Troubleshooting
 
 | You see | Means | Do |
 |---|---|---|
-| `APP_NOT_ONBOARDED` (403) | your principal isn't in `subscriber_apps`, or setup hasn't run since | add it, rerun setup 2 and 4 |
-| `HUB_STALE` | the hub isn't beating: a pipeline stopped or failed | start it; read its event log |
-| `SQL_NOT_ALLOWED` | the rule names a table that isn't in `subscription_tables`, or isn't one simple SELECT | fix the rule |
-| `UNRESOLVED_COLUMN` | the column isn't in your granted `fields` | grant it, or don't use it |
-| the notebook gets 401 or 403 from the App | you lack CAN USE on it, or `api_app` names another App | rerun setup 4; set `api_app` |
-| `TOKEN_UNAVAILABLE` (503) | the App has no ACCESS on your app's credential | run the GRANT setup printed (your admin) |
-| the topic read fails with authorization errors | your credential's identity lacks Receiver on your topic | your admin's step |
-| the hub fails reading the table | no SELECT for the hub's identity, or the offset expression doesn't resolve | rerun the preflight; check `subscription_table_offset` |
+| `INSUFFICIENT_PERMISSIONS` in `access` or on declare | your identity can't `SELECT` the table (or `USE` its catalog/schema) | ask for membership of `hl7-subscribers` |
+| `CALLER_CANNOT_COMPILE` | no `databricks-sql-access` entitlement, or no `CAN USE` on the warehouse | both come with the group; check its grants |
+| `CALLER_TOKEN_REQUIRED` (401) | the App isn't forwarding your token | the App needs `user_api_scopes: [sql]` (the bundle sets it) |
+| `DESTINATION_REQUIRED` | your first declare named no topic | add `destination` |
+| `DESTINATION_TAKEN` | another app registered that topic | use your own topic |
+| `HUB_STALE` | the hub isn't beating: the pipeline stopped or failed | start it; read its event log |
+| the topic read fails with authorization errors | no `ACCESS` on your credential, or its identity lacks Receiver on your topic | your admin's step |
+| `ACCESS_REVOKED` | you lost `SELECT`; the rule is disabled, not deleted | regain access, declare again |
 
-Changed rows (MERGE, UPDATE) aren't re-notified: the hub reads the table's appends (`skipChangeCommits`). A new
-checkpoint starts at the table's latest version, so a first start doesn't replay its history.
+Changed rows (MERGE, UPDATE) aren't re-notified: the hub reads the table's appends. A new checkpoint starts at the
+table's latest version, so a first start doesn't replay its history.

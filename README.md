@@ -44,19 +44,21 @@ streaming table) from a Git folder in your workspace, with no Terraform: [subscr
 ## Subscribe from any application
 
 The interface for external apps is the **Subscription API** (OpenAPI: [`docs/api/openapi.json`](docs/api/openapi.json),
-Swagger at `<api>/docs`) plus **the app's own Event Hubs topic**. Any language works. An app configures only two things,
-its own Databricks service principal and the API's Databricks App name (it looks up the URL, so a rebuilt workspace
-needs no change); the API tells it everything else:
+Swagger at `<api>/docs`, where the App's URL lands: that page is the guide) plus **the app's own Event Hubs topic**.
+Any language works. Who may subscribe is decided by Unity Catalog: the app's identity is a member of the subscribers
+group (SELECT on the sources, CAN USE on the App and its warehouse) and has ACCESS on its own service credential. The
+API compiles every rule **as the caller**, so an app can subscribe to exactly what it can read, and registers it on
+first contact. An app configures its identity, the API's App name, and its own destination (its topic and credential):
 
 ```
-1. GET  <api>/api/v1/connection           → its topic, Kafka bootstrap servers, Unity Catalog credential, token scope,
-                                            and the hub that runs its rules
-2. PUT  <api>/api/v1/subscriptions        {"subscriptions": [{"name": "critical-potassium",
+1. GET  <api>/api/v1/connection           → what's missing (access per source), how to read its topic, its hub
+2. PUT  <api>/api/v1/subscriptions        {"destination": {"topic": "...", "credential": "..."},
+                                           "subscriptions": [{"name": "critical-potassium",
                                             "sql": "SELECT patient_id, value_num FROM silver_observations
                                                     WHERE observation_cd_desc = 'Potassium' AND value_num >= 6.5"}]}
         → ACCEPTED (revision, destination topic), or Databricks' own error and nothing applied
 3. GET  <api>/api/v1/subscriptions?wait=25  → repeat until READY (the hub runs exactly these revisions, a few seconds)
-4. Read the topic with any Kafka client (OAUTHBEARER, token from Unity Catalog for that credential);
+4. Read the topic with any Kafka client (OAUTHBEARER, a token Unity Catalog mints from the app's own credential);
    deduplicate on notificationId
 ```
 
@@ -151,9 +153,10 @@ uv run python examples/subscribers/python/subscriber.py           # declare my_s
 
 1. **Tools:** Java 17+ and Maven 3.9+ (`java -version`, `mvn -v`). If your network blocks Maven Central, point Maven
    at a mirror in `~/.m2/settings.xml`.
-2. **An onboarded app:** a service principal in `subscriber_apps` (`infra/azure/terraform.tfvars`), then `make up`.
-   That creates its views, its hub, and its credential, and writes its two settings (its profile and `api.app`; no
-   secrets) to `examples/subscribers/apps/<app>.properties`. One-time setup:
+2. **An entitled app:** a service principal in the subscribers group (SELECT on silver, CAN USE on the App and the
+   warehouse), with its own topic and credential. On dev, `subscriber_apps` in `infra/azure/terraform.tfvars` plus
+   `make up` create the topic, the connector, and the credential, and `make registry` writes its settings (profile,
+   `api.app`, `destination.*`; no secrets) to `examples/subscribers/apps/<app>.properties`. Setup:
    [docs/subscriptions.md](docs/subscriptions.md#set-up-bring-your-own-service-principal).
 3. **Its profile:** `[<app>]` in `~/.databrickscfg` with the SP's `client_id` and `client_secret`.
 4. **Everything running:** `make demo dev`, which includes the subscription hub and the Subscription API.
@@ -185,7 +188,7 @@ The 26 checks cover:
 - one refusal applying nothing;
 - register → active → notified → changed → cancelled.
 
-[The list](docs/subscriptions.md#end-to-end-checks). The run takes about 2 minutes and exits 1 if any check fails. A check that doesn't apply to the app's grant is SKIP: check 10 needs a source the app isn't granted. Run
+[The list](docs/subscriptions.md#end-to-end-checks). The run takes about 2 minutes and exits 1 if any check fails. A check without its fixture is SKIP: check 10 needs a table the app can't read (`e2e.forbidden_table`). Run
 it first: if it passes, the steps below will work.
 
 ### 1. Run the app
@@ -211,10 +214,10 @@ listening   on hl7_rtm_demo.subscribers.sp-hl7-realtime-demo as consumer group s
 …
 ```
 
-- **`ACCEPTED`** means Databricks compiled the rule against this app's own views in that call. **`ACTIVE`** means the
+- **`ACCEPTED`** means Databricks compiled the rule as this app in that call. **`ACTIVE`** means the
   hub is running exactly that revision. The query shown is the canonical form that's stored. The timestamp is when the
   source record was produced.
-- **Test it in the SQL editor:** `SELECT patient_id, value_num, units FROM hl7_rtm_demo.sub_sp_hl7_realtime_demo.silver_observations
+- **Test it in the SQL editor,** as the app's identity: `SELECT patient_id, value_num, units FROM hl7_rtm_demo.hl7_realtime.silver_observations
   WHERE observation_cd_desc = 'Potassium' AND value_num >= 6.5`. Those are the records the hub delivers (live, not
   historical).
 - **Revision numbers count every change** to that subscription. Running an identical rule again keeps its revision and
@@ -293,8 +296,7 @@ refused     with-labs              SQL_NOT_ALLOWED: a subquery isn't allowed: a 
 ERROR       3 subscription(s) refused; fix MySubscriptions.java
 ```
 
-- **Databricks only offers granted columns.** Its suggestions list only what this app may see, because it compiled
-  against the app's own view.
+- **Databricks' suggestions are the source's columns,** because it compiled the rule as this app against the source.
 - **Why a subquery is refused:** the hub runs the rule with its own permissions, so a rule is one filter over one
   record. Joins, subqueries, and functions that reach outside the record are refused. Remove the three lines before the
   next step.
@@ -370,7 +372,8 @@ interval (5 minutes on a new capacity). Setup, cost, and what's verified: [docs/
 |---|---|
 | Subscription, tenant, region, metastore, name prefix, catalog, Event Hubs capacity | `infra/azure/terraform.tfvars` |
 | Topic names, cluster size, feed rate, checkpoint interval, warehouse, registry project | `databricks.yml` |
-| Subscriber apps (service principal, sources, columns, hub) | `subscriber_apps` in `infra/azure/terraform.tfvars` |
+| Who may subscribe (the group), who may open the App, the per-app rule quota | `subscriber_group`, `app_viewers`, `app_rule_quota` in `databricks.yml` |
+| Subscriber apps on dev (their topic, connector, credential, `.properties`) | `subscriber_apps` in `infra/azure/terraform.tfvars` |
 | Team hubs (name, service principal, rule cap) | `subscriber_hubs` in `infra/azure/terraform.tfvars`; deploy with `make hub dev HUB=<name>` |
 | Fabric tenant, subscription, capacity size and admins (Power BI dashboard) | `infra/fabric/terraform.tfvars` |
 
