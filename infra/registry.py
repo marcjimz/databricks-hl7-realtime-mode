@@ -34,8 +34,19 @@ from pathlib import Path
 import pg8000.native
 from databricks.sdk import WorkspaceClient
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+# The repo (locally) or the bundle's files in the workspace. A serverless python task exec()s this file without
+# __file__, so the registry_init job passes --root=${workspace.file_path} (main() sets ROOT before anything reads it).
+ROOT = Path(__file__).resolve().parents[1] if "__file__" in globals() else Path.cwd()
+
+
+def set_root(root: Path):
+    global ROOT
+    ROOT = Path(root).resolve()
+    if str(ROOT / "src") not in sys.path:
+        sys.path.insert(0, str(ROOT / "src"))
+
+
+set_root(ROOT)
 DEFAULT_GROUP = "hl7-subscribers"  # = the bundle's subscriber_group default
 SHARED_HUB = "edp_shared"  # the hub's name in the registry (registry.sql seeds it)
 NO_TABLES = "silver"  # subscription_tables' value for "none: the hub reads the silver topics"
@@ -366,11 +377,14 @@ def write_example_settings(config: Config, host: str, root: Path = ROOT):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Create or repair the subscription registry (idempotent).")
     parser.add_argument("--target", help="read the values from this target of the bundle (databricks bundle validate)")
+    parser.add_argument("--root", help="the bundle's files (the job passes ${workspace.file_path}); default: this repo")
     parser.add_argument("--examples", action="store_true",
                         help="dev only: write the example apps' settings from Terraform's subscriber_apps")  # fmt: skip
     for arg in ARGS:
         parser.add_argument(f"--{arg}", help=f"the bundle's {ARGS[arg]} (the registry_init job passes it)")
     args = parser.parse_args(argv)
+    if args.root:
+        set_root(args.root)
     try:
         if args.target:
             config = Config.from_target(args.target)

@@ -22,6 +22,7 @@ resources:
           spark_python_task:
             python_file: ${workspace.file_path}/infra/registry.py
             parameters:
+              - --root=${workspace.file_path}  # exec()'d without __file__: where src/ and registry.sql are
               - --catalog=${var.catalog}
               - --schema=${var.schema}
               - --hub_schema=${var.hub_schema}

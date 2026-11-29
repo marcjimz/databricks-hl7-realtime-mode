@@ -131,10 +131,11 @@ def test_the_init_job_passes_every_value_the_script_takes():
     (job,) = _yml(RESOURCES / "registry/init_job.yml")["resources"]["jobs"].values()
     (task,) = job["tasks"]
     assert task["spark_python_task"]["python_file"] == "${workspace.file_path}/infra/registry.py"
-    passed = dict(
-        re.fullmatch(r"--(\w+)=\$\{var\.(\w+)\}", p).groups() for p in task["spark_python_task"]["parameters"]
-    )
-    assert passed == registry.ARGS, "each argument is one bundle variable"
+    params = task["spark_python_task"]["parameters"]
+    assert "--root=${workspace.file_path}" in params, "a serverless python task exec()s the script without __file__"
+    values = [re.fullmatch(r"--(\w+)=\$\{var\.(\w+)\}", p) for p in params if not p.startswith("--root=")]
+    assert all(values), "every other argument is one bundle variable"
+    assert dict(m.groups() for m in values) == registry.ARGS
     (env,) = job["environments"]
     assert env["spec"]["environment_version"] == "3"
     assert {d.split("==")[0] for d in env["spec"]["dependencies"]} == {"pg8000", "databricks-sdk", "sqlglot"}, "pinned"
