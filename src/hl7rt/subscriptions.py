@@ -1,10 +1,11 @@
 """Subscription rules as the hub runs them: every app's SQL rule over a micro-batch of one source, a silver topic or a
 Delta table the hub was given instead (hl7.subscriptions.tables: add_table_source, table_records).
 
-A rule is Databricks SQL (`SELECT <fields> FROM <source> WHERE <condition>`), compiled by Databricks against the app's
-own views when it was registered (src/subscription_api). The hub evaluates each stored condition per record, so the
-same SQL in the SQL editor selects the same records. Before it does, it re-checks each condition
-(subscription_api.rules.check_condition): one filter, no functions that reach outside the record, granted columns only.
+A rule is Databricks SQL (`SELECT <fields> FROM <source> WHERE <condition>`), compiled by Databricks as the app, against
+the real table, when it was registered (src/subscription_api): what an app may read is Unity Catalog's call. The hub
+evaluates each stored condition per record, so the same SQL in the SQL editor selects the same records. Before it does,
+it re-checks each condition (subscription_api.rules.check_condition): one filter, no functions that reach outside the
+record, the source's columns only.
 
 The hub engine (hl7rt.engine) matches simple rules (an OR of AND groups of column-literal comparisons: _groups) on the
 driver (hl7rt.matching) and the rest as Spark expressions, a chunk of rules per expression (matches_sql), in the same
@@ -82,7 +83,9 @@ def table_records(rows: DataFrame, partition: str, offset: str, ts: str) -> Data
 
 @dataclass(frozen=True)
 class Rule:
-    """One enabled subscription revision, as the hub runs it."""
+    """One enabled subscription revision, as the hub runs it. `granted`: the columns it may read and select; None (the
+    registry keeps no per-app grant: Unity Catalog decided when the API compiled it as the app) means its source's
+    columns, which `runnable` fills in."""
 
     subscription_id: str
     name: str
@@ -91,38 +94,47 @@ class Rule:
     where: str | None
     fields: list[str]
     topic: str
-    granted: frozenset[str]
+    granted: frozenset[str] | None = None
+
+
+def granted(r: Rule) -> frozenset[str]:
+    """The columns a rule is held to: its own grant, else every column of its source (none for an unknown source)."""
+    if r.granted is not None:
+        return r.granted
+    schema = SOURCES.get(r.source)
+    return frozenset(f.name for f in schema) if schema is not None else frozenset()
 
 
 _CHECKED: dict[tuple, tuple[str | None, str | None]] = {}  # rule definition + grant -> (error, canonical WHERE)
 
 
-def _check(r: Rule) -> tuple[str | None, str | None]:
+def _check(r: Rule, held_to: frozenset[str]) -> tuple[str | None, str | None]:
     """The hub's own check of one rule, cached by revision (a rule set changes a rule at a time): (error, the WHERE
     regenerated from its parsed tree, which is what the hub evaluates)."""
-    key = (r.subscription_id, r.revision, r.where, tuple(r.fields), r.granted)
+    key = (r.subscription_id, r.revision, r.where, tuple(r.fields), held_to)
     if key not in _CHECKED:
         if len(_CHECKED) > 20_000:  # bounded: old revisions drop out
             _CHECKED.clear()
         try:
-            if not set(r.fields) <= r.granted:
-                raise RuleError("FIELDS_DENIED", f"{sorted(set(r.fields) - r.granted)} not granted to this app")
-            _CHECKED[key] = (None, check_condition(r.where, set(r.granted)))
+            if not set(r.fields) <= held_to:
+                raise RuleError("FIELDS_DENIED", f"{sorted(set(r.fields) - held_to)} not granted to this app")
+            _CHECKED[key] = (None, check_condition(r.where, set(held_to)))
         except RuleError as e:
             _CHECKED[key] = (str(e), None)
     return _CHECKED[key]
 
 
 def runnable(rules: list[Rule]) -> tuple[list[Rule], dict[str, str]]:
-    """The rules that pass the hub's own check (with their canonical WHERE), and the error for each that doesn't
-    (subscription id -> message)."""
+    """The rules that pass the hub's own check (with their canonical WHERE and the columns they're held to), and the
+    error for each that doesn't (subscription id -> message)."""
     good, failed = [], {}
     for r in rules:
-        error, where = _check(r)
+        held_to = granted(r)
+        error, where = _check(r, held_to)
         if error:
             failed[r.subscription_id] = error
         else:
-            good.append(replace(r, where=where))
+            good.append(replace(r, where=where, granted=held_to))
     return good, failed
 
 

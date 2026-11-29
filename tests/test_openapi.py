@@ -29,7 +29,37 @@ def test_every_operation_documents_its_response_and_errors():
             ok = op["responses"]["200"]["content"]["application/json"]["schema"]
             assert ok, f"{method.upper()} {path}: no response schema"
             if path != "/api/v1/health":
-                assert {"401", "403"} <= set(op["responses"]), f"{method.upper()} {path}: auth errors undocumented"
+                assert "401" in op["responses"], f"{method.upper()} {path}: the auth error is undocumented"
+                assert "403" not in op["responses"], "nobody is 'not onboarded': a caller registers on first contact"
+
+
+# Every operation, by the name generated clients call it: the set before self-service registration, less the token
+# endpoint (apps mint their own Event Hubs token from their own credential; the App holds ACCESS on none).
+OPERATIONS = {"health", "getConnection", "validate", "declare", "getStatus", "putSubscription", "cancel"}
+
+
+def test_the_operations_are_the_known_ones_less_the_token_endpoint():
+    ids = {op["operationId"] for operations in _spec()["paths"].values() for op in operations.values()}
+    assert ids == OPERATIONS
+    assert "getTopicToken" not in ids and "/api/v1/connection/token" not in _spec()["paths"]
+    assert "/" not in _spec()["paths"], "the redirect to the guide isn't an operation"
+
+
+def test_the_guide_is_the_contracts_description():
+    """The Swagger page (what `/` opens) is the self-service guide: what you need, the four calls, the errors."""
+    text = _spec()["info"]["description"]
+    for phrase in ("hl7-subscribers", "ACCESS", "curl", "/api/v1/connection", "temporary-service-credentials",
+                   "DESTINATION_REQUIRED", "DESTINATION_TAKEN", "DESTINATION_IMMUTABLE", "APP_RULE_LIMIT_REACHED",
+                   "ACCESS_REVOKED", "CALLER_TOKEN_REQUIRED", "CALLER_CANNOT_COMPILE", "databricks-sql-access",
+                   "notificationId"):  # fmt: skip
+        assert phrase in text, phrase
+    schemas = _spec()["components"]["schemas"]
+    assert schemas["Item"]["properties"]["template"]["deprecated"] is True, "kept: version 1 only adds"
+    assert set(schemas["Destination"]["required"]) == {"topic", "credential"}
+    assert "destination" in schemas["Declared"]["properties"] and "destination" in schemas["One"]["properties"]
+    for name in ("principal", "registered", "access", "problems"):
+        assert name in schemas["Connection"]["properties"], name
+    assert "disabledReason" in schemas["Subscription"]["properties"]
 
 
 def test_clients_never_send_the_identity_header():

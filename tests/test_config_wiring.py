@@ -10,6 +10,7 @@ import ast
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -201,6 +202,56 @@ def test_a_team_hub_runs_as_its_own_service_principal_with_its_own_credential_an
     assert v["hub_schema"]["default"] == "hub_${var.subscription_hub}"  # infra/registry.py creates and grants it
     for key in ("catalog", "eh_namespace"):
         assert "default" not in v[key], f"{key}: environment-specific, set per deployment"
+
+
+# Self-service subscriptions: the API compiles every rule as the caller (the Apps proxy forwards its token), so the
+# App's own identity needs no grant on any table or credential, and anyone may open the App (its page is the guide).
+APP_VARS = {"subscriber_group": "hl7-subscribers", "app_viewers": "users", "app_rule_quota": "200",
+            "app_recheck_seconds": "600"}  # fmt: skip
+APP_ENV = {"HL7_SUBSCRIBER_GROUP": "subscriber_group", "HL7_APP_RULE_QUOTA": "app_rule_quota",
+           "HL7_RECHECK_SECONDS": "app_recheck_seconds", "HL7_SCHEMA": "schema", "HL7_CATALOG": "catalog",
+           "HL7_SOURCE_TABLES": "subscription_tables"}  # fmt: skip
+
+
+def _api():
+    (api,) = _yaml("resources/apps/subscription_api.yml")["resources"]["apps"].values()
+    return api
+
+
+def test_the_api_compiles_as_the_caller_and_anyone_may_open_it():
+    api = _api()
+    assert api["user_api_scopes"] == ["sql"], "exactly the scope that forwards the caller's token for SQL"
+    assert api["permissions"] == [{"group_name": "${var.app_viewers}", "level": "CAN_USE"}]
+    env = {e["name"]: e.get("value") for e in api["config"]["env"]}
+    for name, var in APP_ENV.items():
+        assert env[name] == f"${{var.{var}}}", name
+    assert {r["name"] for r in api["resources"]} == {"sql-warehouse", "registry"}, "no credential is an App resource"
+    for bundle in ("databricks.yml", "subscriptions/databricks.yml"):
+        v = _variables(bundle)
+        for var, default in APP_VARS.items():
+            assert v[var]["default"] == default, f"{bundle}: {var}"
+        assert "schema" in v and "subscription_tables" in v
+
+
+GRANTS_ACCESS = re.compile(r"GRANT\s+ACCESS\s+ON\s+SERVICE\s+CREDENTIAL|grant_credential|SecurableType\.CREDENTIAL",
+                           re.I)  # fmt: skip
+
+
+@pytest.mark.xfail(strict=True, reason="until infra/registry.py drops grant_credential for the App (workstream C)")
+def test_nothing_grants_the_api_access_to_any_service_credential():
+    """Apps mint their own Event Hubs token from their own credential; the App holds ACCESS on none (it would otherwise
+    issue tokens for topics the caller may not read). Terraform/uc.sh grant each app's credential to the app's own
+    service principal, which stays."""
+    hits = []
+    for top in ("src", "infra", "subscriptions"):
+        for f in (ROOT / top).rglob("*"):
+            if (
+                f.suffix in (".py", ".sql", ".yml", ".yaml", ".ipynb")
+                and f.is_file()
+                and GRANTS_ACCESS.search(f.read_text(errors="ignore"))
+            ):
+                hits.append(str(f.relative_to(ROOT)))
+    assert not hits, f"a grant of ACCESS on a service credential to the API's identity in: {hits}"
 
 
 def test_edp_shared_is_the_same_hub_in_the_registry_terraform_and_the_bundle():

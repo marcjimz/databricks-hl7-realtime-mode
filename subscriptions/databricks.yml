@@ -28,12 +28,12 @@ workspace:
 variables:
   # Unity Catalog
   catalog:
-    description: Catalog for the apps' view schemas (<catalog>.sub_<app>) and the hub pipelines' target schema.
+    description: Catalog of the hub pipelines' target schema (and of the silver tables, when subscription_tables is empty).
   hub_schema:
     description: The hub pipelines' target schema in catalog (they write no tables; setup creates it).
     default: hl7_subscriptions
   warehouse:
-    description: SQL warehouse (by name) the API compiles rules on and setup creates views with.
+    description: SQL warehouse (by name) the API compiles rules on, as each caller (members of subscriber_group need CAN USE on it).
     default: Serverless Starter Warehouse
   warehouse_id:
     description: The warehouse's ID (looked up by name).
@@ -97,11 +97,9 @@ variables:
   registry_database:
     description: Postgres database with the registry schemas.
     default: databricks_postgres
-  registry_catalog:
-    description: Register the registry database in Unity Catalog under this name (for monitoring); empty skips it.
-    default: ""
 
-  # The Subscription API
+  # The Subscription API. Self-service: who may subscribe is a Unity Catalog question (the API compiles every rule as
+  # the caller), so nothing is configured per app; a caller registers itself on its first call.
   subscription_api_app:
     description: Name of the Subscription API app (Databricks App names are at most 30 characters).
     default: hl7-subscriptions-${bundle.target}
@@ -111,6 +109,18 @@ variables:
   app_max_instances:
     description: Subscription API instances (maximum).
     default: 2
+  subscriber_group:
+    description: The group whose members may subscribe (SELECT on the sources, CAN USE on the App and its warehouse, the databricks-sql-access entitlement); the API's guide names it.
+    default: hl7-subscribers
+  app_viewers:
+    description: Group granted CAN_USE on the Subscription API App, so anyone can open its guide and ask /connection what's missing (safe - rules compile as the caller). `users` is every workspace user.
+    default: users
+  app_rule_quota:
+    description: Enabled rules per app (its quota, under the hub's cap).
+    default: "200"
+  app_recheck_seconds:
+    description: How often (seconds) the API compiles a caller's access to its sources again, revoking rules it can no longer compile.
+    default: "600"
 
   # The hub (edp_shared, realtime rules; the deferred tier isn't deployed here); the platform's defaults, see the root
   # databricks.yml
@@ -137,16 +147,9 @@ variables:
       order once it's back, while the other apps go on; block = wait for it (one app per hub only).
     default: park
 
-  # Onboarding (read by setup, not by the deployed resources; target.example.yml shows the shape)
-  subscriber_apps:
-    description: "Apps: name -> {principal (an SP's application ID or a user's email), topic, eventhubs_credential,
-      sources, fields (or [\"*\"]), templates, subscription_hub}."
-    type: complex
-    default: {}
-  subscriber_templates:
-    description: "Data templates: name -> {sources, fields}, a narrower grant apps name in templates."
-    type: complex
-    default: {}
+  # Team hubs (read by setup, not by the deployed resources; target.example.yml shows the shape). Apps aren't listed
+  # anywhere: they register themselves through the API, and the platform assigns one to a team hub with
+  # UPDATE subscription_registry.apps SET hub = '<name>'.
   subscriber_hubs:
     description: "Team hubs (bring your own hub, hub/): name -> {application_id, max_enabled_rules}. Usually none."
     type: complex

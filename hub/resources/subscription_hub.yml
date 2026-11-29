@@ -3,8 +3,9 @@
 # ONE definition for both ways to subscribe (docs/subscriptions.md):
 #   - edp_shared, the platform's hub: the main bundle (databricks.yml) includes this file, subscription_hub=edp_shared;
 #   - a team's own hub: hub/databricks.yml deploys this file, subscription_hub=<name>, as the team's service principal.
-# Either way it serves only the apps assigned to it (subscriber_apps.<app>.subscription_hub) and only their realtime
-# rules; every app's deferred rules run on edp_shared's deferred pipeline (resources/pipelines/subscription_hub.yml).
+# Either way it serves only the apps assigned to it (subscription_registry.apps.hub, which the platform sets; apps
+# register themselves on edp_shared) and only their realtime rules; every app's deferred rules run on edp_shared's
+# deferred pipeline (resources/pipelines/subscription_hub.yml).
 # Micro-batch (NOT Real-Time Mode): it needs foreachBatch to apply a changing rule set, which RTM doesn't support.
 # foreach_batch_sink is Public Preview, so this pipeline runs on the PREVIEW channel. One pipeline, a flow per silver
 # source: at 50 apps and 2,000 rules it delivered p99 2.9 s (docs/SCALABILITY.md). For a unit that needs the tightest
