@@ -351,6 +351,10 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
   resolved `_metadata.row_id` on our Epic table; the hub pipeline failed on it (`UNRESOLVED_COLUMN`, dev 2026-11-28).
   A table source's offset is a hash of a column unique per row (`subscription_table_offset`, default
   `xxhash64(msg_id)`), which also gives a row the source replays the same notification ID.
+- **Apps need no permission on any UC credential.** The API's service principal holds ACCESS on each app's service
+  credential (setup grants it; a service credential can't be an App resource) and issues a caller the token of its own
+  credential only (`POST /api/v1/connection/token`, cached per credential until 5 minutes before expiry). An app needs
+  CAN USE on the App and nothing else; isolation stays in the credential's identity (Receiver on that app's topic only).
 - **A notebook's token can't call a Databricks App.** Exchange it at `/oidc/v1/token` (token exchange, `audience` = the
   App's `oauth2_app_client_id`); the Python example does when `DATABRICKS_RUNTIME_VERSION` is set and there's no
   profile (`api.Exchanged`). The exchanged token works for that App only: UC calls keep the notebook's own.

@@ -42,12 +42,13 @@ targets:
 
       # The apps. principal: a service principal's application ID, or a user's email (to try it from a notebook).
       # topic: its own Event Hub. eventhubs_credential: a UC service credential with Event Hubs Data Receiver on that
-      # topic, and ACCESS for the principal. fields: the columns it may read and filter on (["*"]: every column).
+      # topic (setup grants the App ACCESS on it; the principal needs none). fields: the columns it may read and
+      # filter on (["*"]: every column).
       subscriber_apps:
         notebook-test:
           principal: you@example.com
           topic: <the Event Hub created for it>
-          eventhubs_credential: <UC service credential with Receiver on that topic; ACCESS for the principal>
+          eventhubs_credential: <UC service credential with Receiver on that topic>
           sources: [epic_realtime]
           fields: [patient_id, msg_type, patient_point_of_care]
           templates: []

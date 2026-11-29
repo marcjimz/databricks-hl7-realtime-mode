@@ -40,15 +40,16 @@ errors) is the same as everywhere else in this repo: [docs/integration.md](../do
 
 | What | Runs as | Uses |
 |---|---|---|
-| **The Subscription API** (a Databricks App) | the App's own service principal, created with the App | the registry (Lakebase, an App resource), a SQL warehouse to compile rules (an App resource), SELECT on the apps' views (setup grants it) |
+| **The Subscription API** (a Databricks App) | the App's own service principal, created with the App | the registry (Lakebase, an App resource), a SQL warehouse to compile rules (an App resource), SELECT on the apps' views, and **ACCESS on each app's service credential**, to issue the app its topic token (setup grants both) |
 | **The hub** (`hl7rt-<target>-hub-edp_shared`, a serverless pipeline) | whoever deploys the bundle (you, in phase 1) | SELECT on your table; the registry (as its owner); ACCESS on the hub's service credential, to send to the apps' topics |
-| **An app** (a notebook, or the Python or Java example) | its principal: you in phase 1, a service principal later | CAN USE on the App, to call the API; ACCESS on **its own** service credential, to read **its own** topic |
+| **An app** (a notebook, or the Python or Java example) | its principal: you in phase 1, a service principal later | **CAN USE on the App, and nothing else.** It reads its topic with the token the API issues |
 
 - **The caller.** The API knows who's calling from the Apps proxy, which signs every request in with the caller's own
   Databricks identity. No secrets are involved.
 - **The registry.** An app never touches the registry or the table: the API is the only way in.
-- **Reading.** What an app may read is its ACCESS on its UC service credential. That credential's managed identity has
-  Receiver on that app's topic only.
+- **Reading.** The API issues each app a short-lived token from that app's own UC service credential (`POST
+  /api/v1/connection/token`), whose managed identity has Receiver on that app's topic only. Apps need no permission on
+  any credential.
 
 **Cost while running.**
 
@@ -83,7 +84,10 @@ The preflight notebook (Step 1) checks most of them for you.
   `sub_<app>` and `<hub_schema>` to be created for you.
 - [ ] Permission to create a Lakebase project and a Databricks App.
 - [ ] CAN MANAGE on the SQL warehouse. Adding a warehouse to an App needs it; the App itself gets CAN USE.
-- [ ] ACCESS on the two UC service credentials below: the hub's (to send) and your app's (to read).
+- [ ] ACCESS on the hub's UC service credential (to send).
+- [ ] The right to grant ACCESS on each app's service credential (its owner, MANAGE on it, or a metastore admin), so
+  setup can grant it to the App. Without it, setup prints the exact `GRANT ACCESS ON SERVICE CREDENTIAL ...` for your
+  admin to run.
 
 **Already in place (nothing to create; you name them in Step 2)**
 
@@ -94,7 +98,7 @@ connection strings.
 - [ ] The hub's UC service credential (`eh_service_credential`). Its managed identity has **Azure Event Hubs Data
   Sender** on the app topics, and you have ACCESS on it.
 - [ ] Each app's UC service credential. Its managed identity has **Azure Event Hubs Data Receiver** on that app's topic
-  only, and the app's principal has ACCESS on it.
+  only. Nobody but the Subscription API's service principal needs ACCESS on it (setup grants that).
   For a first test, one credential with both roles on one topic is fine. Split them before more than one app
   subscribes: an app's credential is what keeps it from reading another app's topic.
 - [ ] Network: serverless reaches `<namespace>.servicebus.windows.net:9093`. The preflight tests it.
@@ -144,7 +148,7 @@ subscriber_apps:
   notebook-test:
     principal: you@example.com           # phase 1: your email. Later: the app's service principal (application ID)
     topic: <catalog>.subscribers.notebook-test   # its Event Hub
-    eventhubs_credential: <credential>   # Receiver on that topic; ACCESS for the principal
+    eventhubs_credential: <credential>   # Receiver on that topic; setup grants the App ACCESS on it
     sources: [epic_realtime]
     fields: [patient_id, msg_type, patient_point_of_care]   # the columns its rules may select or filter on; ["*"] = all
 ```
@@ -201,9 +205,9 @@ tokens with its own audience). Reading the topic uses a token Unity Catalog issu
 - **The notebook** prints `READY`, then `notification ...` lines. A rule edit prints `ACTIVE` within seconds.
 - **The hub:** the pipeline RUNNING, with no WARN or ERROR in its event log.
 - **The registry:** `setup` → **Status** shows heartbeats per hub and tier.
-- **Latency:** delivery time is the table's commit delay plus the hub's micro-batch. On our dev, the hub alone measured
-  p99 about 2.5 s. Each notification's `source_ts` (the row's `subscription_table_ts`) against the topic's broker
-  timestamp is the end-to-end figure.
+- **Latency:** delivery time is the table's commit delay plus the hub's micro-batch. Measured on dev
+  (2026-11-28) over an Epic table that commits every 4 s: p50 6.9 s, p99 7.9 s from each row's `_ingested_at` to its
+  app's topic, 0 duplicates. Each notification's `source_ts` against the topic's broker timestamp is that figure.
 
 ## Moving to service principals
 
@@ -211,8 +215,8 @@ Phase 1 runs everything as you. To give an app its own identity:
 
 | Principal | Needs | Doesn't need |
 |---|---|---|
-| each app's service principal | CAN USE on the API App (setup grants it); ACCESS on **its own** Receiver credential (your admin); its own topic | Lakebase or the tables: the API is the only way in |
-| the API App's service principal | created with the App; setup grants it the registry and the views | the source table: the views carry the owner's rights |
+| each app's service principal | CAN USE on the API App (setup grants it); its own topic | Lakebase, the tables, or any credential: the API is the only way in |
+| the API App's service principal | created with the App; setup grants it the registry, the views, and ACCESS on each app's credential | the source table: the views carry the owner's rights |
 | the hub (today: the deployer) | SELECT on the source table; ACCESS on the Sender credential; the registry | — |
 
 Change the app's `principal` to the service principal's application ID, rerun **2.** and **4.** in `setup`, and run
@@ -234,7 +238,8 @@ pipelines and the App, resumes. The hub resumes from its checkpoint, so it never
 | `SQL_NOT_ALLOWED` | the rule names a table that isn't in `subscription_tables`, or isn't one simple SELECT | fix the rule |
 | `UNRESOLVED_COLUMN` | the column isn't in your granted `fields` | grant it, or don't use it |
 | the notebook gets 401 or 403 from the App | you lack CAN USE on it, or `api_app` names another App | rerun setup 4; set `api_app` |
-| the topic read fails with authorization errors | no ACCESS on your credential, or its identity lacks Receiver on your topic | your admin's step |
+| `TOKEN_UNAVAILABLE` (503) | the App has no ACCESS on your app's credential | run the GRANT setup printed (your admin) |
+| the topic read fails with authorization errors | your credential's identity lacks Receiver on your topic | your admin's step |
 | the hub fails reading the table | no SELECT for the hub's identity, or the offset expression doesn't resolve | rerun the preflight; check `subscription_table_offset` |
 
 Changed rows (MERGE, UPDATE) aren't re-notified: the hub reads the table's appends (`skipChangeCommits`). A new
