@@ -262,3 +262,11 @@ def test_edp_shared_is_the_same_hub_in_the_registry_terraform_and_the_bundle():
 def test_make_starts_and_stops_every_hub():
     hubs = re.search(r"^HUBS\s*:=(.*)$", (ROOT / "Makefile").read_text(), re.M).group(1).split()
     assert set(hubs) == set(_hubs())
+
+
+def test_the_hub_pipelines_run_with_ansi_on_as_the_sql_editor_does():
+    """Without ANSI, CAST('MRN1' AS INT) is NULL: a rule that should fail on data matched nothing (the isolation harness
+    on dev, 2026-11-29). With it, the rule fails alone, as the SQL editor would have told the app."""
+    for f in ("hub/resources/subscription_hub.yml", "resources/pipelines/subscription_hub.yml"):
+        for p in yaml.safe_load((ROOT / f).read_text())["resources"]["pipelines"].values():
+            assert p["configuration"]["spark.sql.ansi.enabled"] == "true", f

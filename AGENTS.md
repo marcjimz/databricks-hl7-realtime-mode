@@ -196,9 +196,12 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
     app SQL ran with the hub's permissions.
   - **Keep it small.** Don't add custom validation that Databricks already does. Joins and cross-event logic become new
     platform-built sources, not app rules.
-- **The hub evaluates exactly what the SQL editor would.** It runs the stored WHERE with `F.expr` over the record.
-  `tests/test_subscriptions.py` compares the hub with `spark.sql` for each operator, NULLs included. The hub re-checks
-  each rule (shape plus granted columns) before running it, and a rule that fails on data is FAILED alone.
+- **The hub evaluates exactly what the SQL editor would.** It runs the stored WHERE with `F.expr` over the record,
+  with **ANSI on** (`spark.sql.ansi.enabled` in both hub pipelines' configuration): a serverless pipeline doesn't have
+  it by default, and without it `CAST('MRN1' AS INT)` is NULL, so a rule that should fail on data matched nothing
+  (seen in the isolation harness on dev, 2026-11-29). `tests/test_subscriptions.py` compares the hub with `spark.sql`
+  for each operator, NULLs included. The hub re-checks each rule (shape plus granted columns) before running it, and a
+  rule that fails on data is FAILED alone.
 - **Grants live in Unity Catalog, and they are the caller's own.** A group (`subscriber_group`, default
   `hl7-subscribers`) holds SELECT on the sources (plus USE CATALOG/SCHEMA), CAN USE on the App and its warehouse, and the
   `databricks-sql-access` entitlement; entitling an app = its identity joins the group and gets ACCESS on its own

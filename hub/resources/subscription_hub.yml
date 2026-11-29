@@ -27,6 +27,7 @@ x-hub: &hub
       - sqlglot>=30.27         # the hub re-checks each SQL rule (src/subscription_api/rules.py)
       - confluent-kafka>=2.6   # a producer per app on the driver, so one app's broken hub can't stall another's
 x-hub-conf: &hub_conf
+  spark.sql.ansi.enabled: "true"  # as the SQL editor: a rule that errors on data fails, instead of matching nothing
   hl7.subscriptions.hub: ${var.subscription_hub}
   hl7.subscriptions.on_failure: ${var.hub_on_failure}
   hl7.subscriptions.chunk: ${var.hub_rules_per_projection}

@@ -291,8 +291,8 @@ def verdict(scenario: str, baseline: dict, injection: dict, recovery: dict | Non
 
     failed = {name(f["owner"]) for w in (injection, recovery) if w for f in w.get("failed", [])}
     out.append({"criterion": "apps with FAILED rules", "baseline": sorted(name(f["owner"]) for f in baseline.get(
-        "failed", [])), "injection": sorted(failed), "bar": f"subset of {sorted(may_fail)}",
-        "pass": failed <= may_fail})  # fmt: skip
+        "failed", [])), "injection": sorted(failed), "bar": f"= {sorted(may_fail)}" if may_fail else "none",
+        "pass": failed == may_fail})  # the injected bad rule must fail, and nothing else may  # fmt: skip
 
     gap = injection.get("progress", {}).get("largest_gap_s")
     out.append({"criterion": "largest gap between batches", "baseline": baseline.get("progress", {}).get(
@@ -326,18 +326,33 @@ class Registry:
     granted here and revoked at close)."""
 
     def __init__(self, env: dict):
-        import pg8000.native
         from databricks.sdk import WorkspaceClient
 
         self.w = WorkspaceClient()  # DATABRICKS_HOST + DATABRICKS_AUTH_TYPE=azure-cli, as make sets them
-        endpoint = f"projects/{env['project']}/branches/production/endpoints/primary"
+        self.endpoint = f"projects/{env['project']}/branches/production/endpoints/primary"
         self.me = self.w.current_user.me().user_name
-        self.db = pg8000.native.Connection(
-            self.me, host=self.w.postgres.get_endpoint(name=endpoint).status.hosts.host, database=DATABASE,
-            password=self.w.postgres.generate_database_credential(endpoint=endpoint).token,
+        self.db = self._connect()
+        self.granted: set[str] = set()
+
+    def _connect(self):
+        import pg8000.native
+
+        return pg8000.native.Connection(
+            self.me, host=self.w.postgres.get_endpoint(name=self.endpoint).status.hosts.host, database=DATABASE,
+            password=self.w.postgres.generate_database_credential(endpoint=self.endpoint).token,
             ssl_context=ssl.create_default_context(),
         )  # fmt: skip
-        self.granted: set[str] = set()
+
+    def query(self, sql: str, **params):
+        """A read outside any transaction. Lakebase drops idle connections (and a sleeping laptop drops them all): a
+        network error reopens the connection and asks once more, as the hub's client does."""
+        from pg8000.exceptions import InterfaceError
+
+        try:
+            return self.db.run(sql, **params)
+        except InterfaceError:
+            self.db = self._connect()
+            return self.db.run(sql, **params)
 
     def register(self, principal: str, quota: int) -> str:
         """The app's role and row, as the API's first contact does (subscription_api.register, SECURITY DEFINER)."""
@@ -400,7 +415,7 @@ class Registry:
         self.granted.discard(role)
 
     def states(self, roles: list[str]):
-        return self.db.run(
+        return self.query(
             "SELECT s.owner, CASE WHEN st.revision = s.revision THEN st.state WHEN s.enabled THEN 'PENDING' ELSE "
             "'CANCELLING' END AS state, count(*) FROM subscription_registry.subscriptions s LEFT JOIN "
             "subscription_registry.status st ON st.subscription_id = s.subscription_id AND st.hub = :h "
@@ -420,22 +435,22 @@ class Registry:
         """The hub's side of a window: hub_progress phases and totals, the largest gap between batches, circuit changes
         and openings, parked rows now, and FAILED rules now."""
         win = {"h": HUB, "tier": TIER, "f": frm, "t": to}
-        row = self.db.run(progress_sql(), **win)[0]
+        row = self.query(progress_sql(), **win)[0]
         progress = {"batches": int(row[0]), "rows": int(row[1]), "delivered": int(row[2]), "parked": int(row[3]),
                     "phases": {}}  # fmt: skip
         for k, p in enumerate(PHASES):
             p50, p99, mx = row[4 + 3 * k : 7 + 3 * k]
             progress["phases"][p] = {"p50": _num(p50), "p99": _num(p99), "max": _num(mx)}
-        progress["largest_gap_s"] = _num(self.db.run(GAP_SQL, **win)[0][0])
+        progress["largest_gap_s"] = _num(self.query(GAP_SQL, **win)[0][0])
         log: dict[str, dict[str, int]] = {}
-        for app, state, n, _ in self.db.run(DELIVERY_LOG_SQL, h=HUB, f=frm, t=to):
+        for app, state, n, _ in self.query(DELIVERY_LOG_SQL, h=HUB, f=frm, t=to):
             log.setdefault(app, {})[state] = int(n)
         return {
             "progress": progress,
             "delivery_log": log,
-            "openings": [iso(at) for (at,) in self.db.run(OPENINGS_SQL, h=HUB, f=frm, t=to)],
-            "pending": {app: int(n) for app, n in self.db.run(PENDING_SQL, h=HUB)},
-            "failed": [{"owner": o, "name": n, "error": (e or "")[:200]} for o, n, e in self.db.run(FAILED_SQL, h=HUB)],
+            "openings": [iso(at) for (at,) in self.query(OPENINGS_SQL, h=HUB, f=frm, t=to)],
+            "pending": {app: int(n) for app, n in self.query(PENDING_SQL, h=HUB)},
+            "failed": [{"owner": o, "name": n, "error": (e or "")[:200]} for o, n, e in self.query(FAILED_SQL, h=HUB)],
         }
 
     def close(self):
