@@ -202,10 +202,13 @@ def test_the_notebook_needs_the_python_its_packages_need():
     assert "Environment version 4" in _cells()[0], "the markdown says which serverless environment to pick"
 
 
-def test_the_notebook_runs_the_example_as_you_with_its_rules_then_cancels_them(monkeypatch, capsys):
-    """Every cell, in order, with dbutils and spark stood in for and subscriber.main recorded."""
+@pytest.mark.parametrize("destination", [{}, {"destination_topic": "cat.subscribers.me",
+                                              "destination_credential": "sub_me_eventhubs"}])  # fmt: skip
+def test_the_notebook_runs_the_example_as_you_with_its_rules_then_cancels_them(monkeypatch, capsys, destination):
+    """Every cell, in order, with dbutils and spark stood in for and subscriber.main recorded. The destination widgets
+    are passed as the example's settings when set (the first run), left out when blank (the API has them)."""
     monkeypatch.chdir(PY)  # a notebook's working directory is its folder in the Git folder
-    calls, widgets = [], {}
+    calls, widgets = [], dict(destination)
 
     def main(argv, rules=None):
         calls.append((argv, rules))
@@ -222,13 +225,25 @@ def test_the_notebook_runs_the_example_as_you_with_its_rules_then_cancels_them(m
     exec(compile(NOTEBOOK.read_text(), str(NOTEBOOK), "exec"), namespace)
 
     (run, rules), (cleanup, none) = calls
-    assert run == ["api.app=hl7-subscriptions-dev", "identity=user", "consumer.group=someone-notebook",
+    dest = [f"destination.{k.removeprefix('destination_')}={v}" for k, v in destination.items()]
+    assert run == ["api.app=hl7-subscriptions-dev", "identity=user", *dest, "consumer.group=someone-notebook",
                    "--duration=300"]  # fmt: skip
     assert rules is namespace["RULES"] and none == {}, "its own rules, then an empty set: every one cancelled"
-    assert "identity=user" in cleanup and "api.app=hl7-subscriptions-dev" in cleanup
+    assert cleanup == ["api.app=hl7-subscriptions-dev", "identity=user", *dest]
+    assert {"destination_topic", "destination_credential", "api_app", "source"} <= set(widgets)
     for sql in rules.values():
         assert parse(sql, {"epic_realtime"}, "cat.sub_me").source == "epic_realtime", "a shape the API takes"
     assert sys.version.split()[0] in capsys.readouterr().out, "prints the Python it runs on"
+
+
+def test_the_notebook_says_what_a_subscriber_needs():
+    """Self-service: membership of the subscribers group (SELECT, CAN USE on the App and the warehouse, SQL access) and
+    ACCESS on your own credential; nothing is onboarded for you."""
+    intro = _cells()[0]
+    for word in ("hl7-subscribers", "SELECT", "CAN USE", "ACCESS", "destination_topic", "destination_credential",
+                 "Environment version 4"):  # fmt: skip
+        assert word in intro, word
+    assert "onboard" not in NOTEBOOK.read_text()
 
 
 def test_subscriber_imports_e2e_only_for_the_checks():

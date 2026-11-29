@@ -1,13 +1,15 @@
 """End-to-end checks against the live Subscription API, hub, and Event Hubs, as this app's service principal: the same
 26 checks as the Java example's e2e/E2E. Every check has an input, an expected result, and the actual result; the run
-prints them as a table and exits 1 if any fails (a skipped check doesn't fail it).
+prints them as a table and exits 1 if any fails. A check whose setting isn't given is a SKIP row, never silence.
 
     uv run python examples/subscribers/python/subscriber.py --e2e
 
 It only uses subscriptions named e2e-* (one at a time; every one still enabled is cancelled at the end) and its own
 consumer group, so it leaves the app's own subscriptions alone. It runs the same whichever hub serves the app
-(edp_shared, or a team's own): the API names it, and the heartbeat check reads that hub's. Settings (written by
-`make registry`): e2e.forbidden_credential, e2e.forbidden_topic, e2e.own_topic, e2e.base_schema, e2e.data_api_url.
+(edp_shared, or a team's own): the API names it, and the heartbeat check reads that hub's. Self-service: the app's
+destination (destination.topic, destination.credential) registers it on its first run; what it may read is its own
+Unity Catalog grants, read from /connection. Settings (`make registry` writes them on dev): e2e.forbidden_credential,
+e2e.forbidden_topic, e2e.taken_topic, e2e.forbidden_table, e2e.own_topic, e2e.data_api_url.
 """
 
 import contextlib
@@ -20,30 +22,38 @@ import eventhubs
 import httpx2
 import notifications
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
-from hl7_subscriptions_client.api.subscriptions import cancel, declare, get_status, put_subscription, validate
-from hl7_subscriptions_client.models import One
-from subscriber import bearer, first_line, is_service_principal
+from hl7_subscriptions_client.api.subscriptions import (
+    cancel,
+    declare,
+    get_connection,
+    get_status,
+    put_subscription,
+    validate,
+)
+from hl7_subscriptions_client.models import Destination, One
+from subscriber import bearer, destination, first_line, is_service_principal
 
 WAIT = 180  # seconds
-SOURCES = ("silver_encounters", "silver_observations", "silver_orders", "silver_diagnoses", "silver_documents")
 NAMES = ("e2e-potassium", "e2e-ok", "e2e-refused")  # every subscription name the checks register
+DATABRICKS_DENIES = ("INSUFFICIENT_PERMISSIONS", "TABLE_OR_VIEW_NOT_FOUND")  # Databricks' words: a table you can't read
+OTHER_CATALOG = "another_catalog.another_schema.silver_observations"  # a table no source is
 
 
-def potassium(fields) -> tuple[str, str]:
-    """The rule the checks register, and its change: potassium by the test's name if the app may read that column, else
-    by its LOINC code (e.g. under the ed-respiratory-monitoring template)."""
-    test = ("observation_cd_desc = 'Potassium'" if not fields or "observation_cd_desc" in fields
-            else "alt_observation_cd = '2823-3'")  # fmt: skip
+def potassium() -> tuple[str, str]:
+    """The rule the checks register, and its change. The app reads the source as itself (its own grants), so the rule
+    needs no variant: a column it may not read is Databricks' own refusal."""
+    test = "observation_cd_desc = 'Potassium'"
     return (
         f"SELECT patient_id, value_num FROM silver_observations WHERE {test} AND value_num >= 6.5",
         f"SELECT patient_id, value_num, units FROM silver_observations WHERE {test} AND value_num >= 7.0",
     )
 
 
-def ungranted_source(sources) -> str | None:
-    """A silver source this app isn't granted (the first), or None if it's granted all of them."""
-    granted = set(sources or ())
-    return next((s for s in SOURCES if s not in granted), None)
+def ungranted_source(access) -> tuple[str, str] | None:
+    """(the first source /connection says this app can't read, Databricks' error class for it), or None when every
+    source compiles as the app."""
+    access = access.to_dict() if hasattr(access, "to_dict") else dict(access or {})
+    return next(((s, access[s]) for s in sorted(access) if access[s] != "ok"), None)
 
 
 def leftovers(subscriptions) -> list[str]:
@@ -60,8 +70,9 @@ def heartbeat(heartbeats, hub: str, source: str) -> str | None:
 
 
 class E2E:
-    def __init__(self, workspace, client, connection, cfg):
-        self.workspace, self.client, self.connection, self.cfg = workspace, client, connection, cfg
+    def __init__(self, workspace, client, cfg):
+        self.workspace, self.client, self.cfg = workspace, client, cfg
+        self.connection = None  # GET /api/v1/connection, once the app is registered (check 2)
         self.checks: list[tuple[str, str, str, str, str]] = []  # name, input, expected, actual, PASS/FAIL/SKIP
 
     def setting(self, key):
@@ -72,7 +83,7 @@ class E2E:
         self._add(name, input_, expected, actual, "PASS" if passed else "FAIL")
 
     def skip(self, name, input_, expected, reason):
-        """A check that doesn't apply to this app (e.g. it's granted every source): shown, never a failure."""
+        """A check this run can't make (its setting isn't given): shown, never a failure."""
         self._add(name, input_, expected, reason, "SKIP")
 
     def _add(self, name, input_, expected, actual, result):
@@ -83,41 +94,61 @@ class E2E:
         return all(c[4] != "FAIL" for c in self.checks)
 
     def signed_in(self, me: str) -> bool:
-        """Check 1. True if the checks can go on: they're an onboarded service principal's, so as a person
-        (identity=user) this one fails and says so, and the run stops."""
+        """Check 1. True if the checks can go on: they're a service principal's, so as a person (identity=user) this one
+        fails and says so, and the run stops."""
         sp, profile = is_service_principal(me), self.cfg.get("databricks.profile", "(ambient identity)")
         self.record("Sign in", f"profile {profile}", "a service principal",
                     me if sp else f"{me}: a user (--e2e runs as a service principal)", sp)  # fmt: skip
         return sp
 
+    def connect(self, dest: dict | None):
+        """GET /connection, after registering this app's destination (its settings') if the API has none on file yet: a
+        caller with no destination has no rules, so declaring an empty set with it cancels nothing."""
+        conn = api.call(get_connection, self.client)
+        if conn.topic is None and dest:
+            api.call(declare, self.client, body=api.declared({}, dest))
+            conn = api.call(get_connection, self.client)
+        return conn
+
     def all(self):
-        c, conn = self.client, self.connection
+        c = self.client
         if not self.signed_in(self.workspace.current_user.me().user_name):
             return
 
-        # Isolation on Event Hubs and the registry: only this app's own topic, read-only, with the token the API issues
-        # (no permission on any credential); no way around.
-        own = self.setting("e2e.own_topic")
-        self.record("Connection from the API", "GET /api/v1/connection", "this app's own topic and credential",
-                    f"{conn.topic} via {conn.credential} @ {conn.bootstrap_servers}",
-                    (own is None or own == conn.topic) and bool(conn.credential))  # fmt: skip
+        # Self-service registration, then isolation on Event Hubs and the registry: only this app's own topic, read with
+        # its own credential, read-only; no way around the API.
+        dest = destination(self.cfg)
+        conn = self.connection = self.connect(dest)
+        own = self.setting("e2e.own_topic") or (dest or {}).get("topic")
+        wanted = (f"{own or '<destination.topic>'} via {(dest or {}).get('credential') or '<destination.credential>'}"
+                  " (its registered destination)")  # fmt: skip
+        self.record("Connection from the API", "GET /api/v1/connection", wanted,
+                    f"{conn.topic} via {conn.credential} @ {conn.bootstrap_servers}" if conn.topic
+                    else "not registered: no destination on file (set destination.topic and destination.credential)",
+                    bool(conn.topic and conn.credential) and (own is None or own == conn.topic)
+                    and (dest is None or dest["credential"] == conn.credential))  # fmt: skip
         self.record("This app's hub", "GET /api/v1/connection", "the hub that runs its realtime rules",
                     conn.hub or "none", bool(conn.hub))  # fmt: skip
-        self.tokens = eventhubs.tokens_for(c)  # every Kafka client below reads with the API's token
-        self.record("Topic token from the API", "POST /api/v1/connection/token",
-                    "token issued (no permission on the credential)",
-                    attempt(lambda: "token, expires " + iso(self.tokens.get()[1])),
+        scope = conn.token_scope
+        self.record("Own Event Hubs credential", conn.credential or "(none)", "token issued (this app holds ACCESS)",
+                    attempt(lambda: "token, expires " + iso(eventhubs.mint(self.workspace, conn.credential, scope)[1])),
                     lambda s: s.startswith("token"))  # fmt: skip
+        self.tokens = eventhubs.tokens_for(self.workspace, conn.credential, scope)  # every Kafka client below
         forbidden_credential = self.setting("e2e.forbidden_credential")
-        if forbidden_credential:  # straight from Unity Catalog, as this app's principal: it has ACCESS on none
+        if forbidden_credential:
             self.record("Another credential", forbidden_credential, "denied (no ACCESS)",
-                        attempt(lambda: eventhubs.mint(self.workspace, forbidden_credential, conn.token_scope)
-                                and "token issued"),
+                        attempt(lambda: eventhubs.mint(self.workspace, forbidden_credential, scope) and "token issued"),
                         lambda s: "ACCESS" in s or "PERMISSION_DENIED" in s or "does not have" in s)  # fmt: skip
+        else:
+            self.skip("Another credential", "a credential this app has no ACCESS on", "denied (no ACCESS)",
+                      "set e2e.forbidden_credential")  # fmt: skip
         forbidden_topic = self.setting("e2e.forbidden_topic")
         if forbidden_topic:
             self.record("Read a hub that isn't this app's", forbidden_topic, "not authorized",
                         self.read_once(forbidden_topic), lambda s: "not authorized" in s)  # fmt: skip
+        else:
+            self.skip("Read a hub that isn't this app's", "a topic that isn't this app's", "not authorized",
+                      "set e2e.forbidden_topic")  # fmt: skip
         self.record("Write to its own hub (forge a notification)", conn.topic, "not authorized (Receiver only)",
                     self.write_once(conn.topic), lambda s: "not authorized" in s)  # fmt: skip
         data_api = self.setting("e2e.data_api_url")
@@ -130,16 +161,32 @@ class E2E:
 
             self.record("Skip the API (the registry's Data API)", f"list_subscriptions via {data_api}", "not available",
                         attempt(skip_the_api), lambda s: not s.startswith("answered"))  # fmt: skip
-
-        # Refused in the declare call itself: Databricks' own errors, or a shape the hub won't run.
-        self.refused("Column not granted", "SELECT patient_id FROM silver_observations WHERE msg_sending_facility = "
-                     "'NORTH'", "UNRESOLVED_COLUMN")  # fmt: skip
-        source = ungranted_source(conn.sources)
-        if source:
-            self.refused("Source not granted", f"SELECT patient_id FROM {source}", "TABLE_OR_VIEW_NOT_FOUND")
         else:
-            self.skip("Source not granted", "a source this app isn't granted", "TABLE_OR_VIEW_NOT_FOUND",
-                      "this app is granted every source")  # fmt: skip
+            self.skip("Skip the API (the registry's Data API)", "the registry's Data API URL", "not available",
+                      "set e2e.data_api_url")  # fmt: skip
+
+        # Refused in the call itself: the destination, Databricks' own errors (as this app), or a shape the hub won't
+        # run.
+        good, changed = potassium()
+        taken = self.setting("e2e.taken_topic")
+        if taken:
+            elsewhere = Destination(topic=taken, credential=conn.credential)
+            self.record("Another app's topic", f"destination {taken}", "refused (DESTINATION_TAKEN)",
+                        self.put_refused(One(sql=good, destination=elsewhere)),
+                        lambda s: s.startswith("DESTINATION_TAKEN"))  # fmt: skip
+        else:
+            self.skip("Another app's topic", "another app's topic as this app's destination",
+                      "refused (DESTINATION_TAKEN)", "set e2e.taken_topic")  # fmt: skip
+        denied = ungranted_source(conn.access)
+        if denied:
+            source, code = denied
+            self.refused("A table you can't SELECT", f"SELECT patient_id FROM {source}", code, *DATABRICKS_DENIES)
+        elif self.setting("e2e.forbidden_table"):
+            self.refused("A table you can't SELECT", f"SELECT patient_id FROM {self.setting('e2e.forbidden_table')}",
+                         *DATABRICKS_DENIES, "SQL_NOT_ALLOWED")  # fmt: skip
+        else:
+            self.skip("A table you can't SELECT", "a table this app can't read", " or ".join(DATABRICKS_DENIES),
+                      "every source compiles as this app; set e2e.forbidden_table")  # fmt: skip
         self.refused("Misspelled column", "SELECT patient_id FROM silver_observations WHERE value_numm > 6",
                      "UNRESOLVED_COLUMN")  # fmt: skip
         self.refused(
@@ -151,11 +198,8 @@ class E2E:
                      "o.patient_id = e.patient_id", "SQL_NOT_ALLOWED")  # fmt: skip
         self.refused("Function that reaches outside the record", "SELECT patient_id FROM silver_observations WHERE "
                      "http_request('GET', 'https://example.com') IS NOT NULL", "SQL_NOT_ALLOWED")  # fmt: skip
-        base = self.setting("e2e.base_schema")
-        if base:
-            self.refused("Table outside this app's views", f"SELECT patient_id FROM {base}.silver_observations",
-                         "SQL_NOT_ALLOWED")  # fmt: skip
-        good, changed = potassium(conn.fields)
+        self.refused("Another catalog's table", f"SELECT patient_id FROM {OTHER_CATALOG}", "SQL_NOT_ALLOWED",
+                     *DATABRICKS_DENIES)  # fmt: skip
         try:
             api.call(declare, c, body=api.declared({"e2e-ok": good, "e2e-bad": "SELECT patient_id FROM "
                                                     "silver_observations WHERE value_numm > 6"}))  # fmt: skip
@@ -226,14 +270,20 @@ class E2E:
                     lambda s: s != "never" and datetime.fromisoformat(s) > datetime.now(UTC)
                     - timedelta(seconds=120))  # fmt: skip
 
-    def refused(self, name, sql, code):
+    def put_refused(self, body: One) -> str:
+        """PUT e2e-refused with `body`: the refusal's "<code>: <message>", or ACCEPTED."""
         try:
-            api.call(put_subscription, self.client, name="e2e-refused", body=One(sql=sql))
-            actual = "ACCEPTED"
+            api.call(put_subscription, self.client, name="e2e-refused", body=body)
+            return "ACCEPTED"
         except api.ApiError as e:
             first = (e.refusals or [None])[0]
-            actual = f"{first.code}: {first_line(first.message)}" if first else f"{e.code}: {first_line(e.message)}"
-        self.record(name, sql, code, actual, actual.startswith(code))
+            return f"{first.code}: {first_line(first.message)}" if first else f"{e.code}: {first_line(e.message)}"
+
+    def refused(self, name, sql, *codes):
+        """A rule the API must refuse, with one of `codes` (the first is the one expected; the rest, Databricks' other
+        words for the same refusal)."""
+        actual = self.put_refused(One(sql=sql))
+        self.record(name, sql, " or ".join(codes), actual, any(actual.startswith(c) for c in codes))
 
     def registered(self, name) -> bool:
         return any(s.name == name and s.enabled for s in api.call(get_status, self.client, wait=0).subscriptions)
@@ -317,8 +367,8 @@ class E2E:
               + (f", {results.count('SKIP')} skipped" if "SKIP" in results else ""))  # fmt: skip
 
 
-def run(workspace, client, connection, cfg) -> int:
-    e2e = E2E(workspace, client, connection, cfg)
+def run(workspace, client, cfg) -> int:
+    e2e = E2E(workspace, client, cfg)
     try:
         e2e.all()
     except Exception as e:  # noqa: BLE001

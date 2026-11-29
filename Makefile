@@ -5,7 +5,8 @@
 #
 #   make up               build or rebuild Azure (Terraform plan -> you confirm -> apply), then make uc + registry
 #   make uc               create or repair the Unity Catalog catalog and credentials (idempotent)
-#   make registry         create or repair the Lakebase subscription registry and onboard subscriber apps (idempotent)
+#   make registry         create or repair the Lakebase subscription registry and its hubs (idempotent); apps register
+#                         themselves through the API, so it prints the admin GRANTs for the subscribers group instead
 #   make fabric-up        our own Fabric capacity for the live Power BI dashboard (plan -> you confirm -> apply; it bills)
 #   make fabric-pause     stop its billing (fabric-resume to start again, fabric-down to destroy it)
 #   make powerbi          the dashboard's views, its read-only SP's grants, and the Power BI model + report (idempotent)
@@ -19,7 +20,8 @@
 #
 #   make subscriptions TARGET=<env>       the subscription layer alone, into a workspace that has its own data, no
 #                                         Terraform (subscriptions/; your environment: subscriptions/targets/<env>.yml):
-#                                         registry, deploy, start the Subscription API, its grants, start the hubs
+#                                         registry, deploy, start the Subscription API, its role, start the hub; then it
+#                                         prints the admin GRANTs (the subscribers group) for you to run once
 #   make subscriptions-stop TARGET=<env>  stop its hub pipeline and its Subscription API
 #
 # The subscriber examples run on their own, from the repo root:

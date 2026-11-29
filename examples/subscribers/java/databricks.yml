@@ -24,14 +24,18 @@ variables:
     description: The app's service principal (application ID); the job runs as it.
   api_app:
     description: The Subscription API's Databricks App name (the app looks up its URL).
+  destination_topic:
+    description: The app's own Event Hub (its destination; registers it on the first run).
+  destination_credential:
+    description: The app's own UC service credential (Receiver on its topic; it holds ACCESS).
   forbidden_credential:
-    description: A credential the app must not use (the hub's).
+    description: A credential the app has no ACCESS on (the hub's).
   forbidden_topic:
     description: A topic the app must not read (a silver entity topic).
-  own_topic:
-    description: The app's own hub, which it must not write to.
-  base_schema:
-    description: The platform's silver schema; rules must use the app's own views instead.
+  taken_topic:
+    description: Another app's topic; as this app's destination it must be refused (DESTINATION_TAKEN).
+  forbidden_table:
+    description: A table the app can't SELECT; a rule on it must be refused.
   data_api_url:
     description: The Lakebase Data API URL apps used before the Subscription API; it must be gone.
 
@@ -50,10 +54,13 @@ resources:
               - --e2e
               - api.app=${var.api_app}
               - consumer.group=${var.app}
+              - destination.topic=${var.destination_topic}
+              - destination.credential=${var.destination_credential}
               - e2e.forbidden_credential=${var.forbidden_credential}
               - e2e.forbidden_topic=${var.forbidden_topic}
-              - e2e.own_topic=${var.own_topic}
-              - e2e.base_schema=${var.base_schema}
+              - e2e.taken_topic=${var.taken_topic}
+              - e2e.forbidden_table=${var.forbidden_table}
+              - e2e.own_topic=${var.destination_topic}
               - e2e.data_api_url=${var.data_api_url}
       environments:
         - environment_key: java

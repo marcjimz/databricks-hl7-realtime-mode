@@ -8,33 +8,30 @@ Two inputs, the same steps (a Config):
 
   Lakebase project  <registry_project> (created if missing; scales to zero)
   registry schema   src/registry/registry.sql (tables, owner trigger, RLS, API functions, monitor views, grants)
-  UC catalog        <catalog>_registry (a target: registry_catalog, empty skips it): the registry database in Unity
-                    Catalog, read by the subscriptions dashboard (schema subscription_monitor; nothing granted to apps)
-  subscriber apps   terraform var subscriber_apps (or the target's), per app:
-                      - a NOLOGIN Postgres role app_<name> in `subscriber`, usable only by the Subscription API, and its
-                        binding (principal, topic, credential, hub, sources, fields) and its data templates
-                        (subscriber_templates). Apps removed from the config lose it. A principal is a service
-                        principal's application ID, or (a target only) a user's email, stored lowercase.
-                      - UC views <catalog>.sub_<name>.<source> exposing only its granted fields: Databricks compiles
-                        the app's SQL against them, and developers test rules there in the SQL editor. Over silver
-                        (Terraform), or over the target's subscription_tables, with their columns from Unity Catalog.
-                      - CAN_USE on the Subscription API app
+  UC catalog        <catalog>_registry (Terraform's path): the registry database in Unity Catalog, read by the
+                    subscriptions dashboard (schema subscription_monitor; nothing granted to apps)
   subscription hubs edp_shared (the platform's; the main bundle, or the subscriptions bundle, deploys it) and each team
                     hub of terraform var subscriber_hubs (bring your own hub: the team deploys hub/ as its service
-                    principal), and which one serves each app (subscriber_apps.<app>.subscription_hub). A team hub's SP
-                    gets a login role in hub_<name> (in `hub`: it reads only its apps' rules and writes only its own
-                    rows), use of the Lakebase project, and a schema <catalog>.hub_<name> for its pipeline. Hubs gone
-                    from the config are deleted once their apps are back on edp_shared. A target's hub pipelines get
-                    their schema <catalog>.<hub_schema>.
-  Subscription API  its service principal joins `subscription_service` (so it can act as each app) and may read the
-                    apps' views; the Lakebase Data API is turned off, so the API is the only way in
+                    principal). A team hub's SP gets a login role in hub_<name> (in `hub`: it reads only its apps' rules
+                    and writes only its own rows), use of the Lakebase project, and a schema <catalog>.hub_<name> for
+                    its pipeline. A hub gone from the config is deleted once its apps are moved back to edp_shared. A
+                    target's hub pipelines get their schema <catalog>.<hub_schema>.
+  Subscription API  its service principal joins `subscription_service` (so it can act as each app); the Lakebase Data
+                    API is turned off, so the API is the only way in
+  admin grants      printed as copy-paste (after the deploy): what the subscribers group needs (SELECT on the configured
+                    tables, USE CATALOG, USE SCHEMA, CAN USE on the warehouse, the databricks-sql-access entitlement),
+                    and what the hub's identity needs (SELECT on the tables, ACCESS on the Sender credential)
   app settings      (Terraform only) examples/subscribers/apps/<app>.properties (gitignored) for the example apps,
-                    rewritten every run (URLs change when the workspace is rebuilt). The profile name defaults to the
-                    app name.
+                    rewritten every run (URLs change when the workspace is rebuilt): their destination (the Event Hub
+                    and credential Terraform and infra/uc.sh made for each) and the e2e's settings. A dev convenience.
 
-Two phases: before the bundle deploys (--phase before-deploy: everything above but the Subscription API's grants), and
-after it deployed the API (--phase after-deploy: its grants). Without --phase, both: until the API exists, its grants
-are skipped, so `make demo dev` runs this before and after its deploy.
+Self-service: nothing here is per app. An app registers itself on its first call to the Subscription API, declares its
+own destination, and reads what its own Unity Catalog grants allow (membership of the subscribers group). The platform
+assigns an app to a team hub with UPDATE subscription_registry.apps SET hub = '<name>'.
+
+Two phases: before the bundle deploys (--phase before-deploy: everything above but the Subscription API's role and the
+printed grants), and after it deployed the API (--phase after-deploy). Without --phase, both: until the API exists, its
+part is skipped, so `make demo dev` runs this before and after its deploy.
 
 Runs as you (the project owner): Terraform's path authenticated like the rest of the Makefile (DATABRICKS_HOST + Azure
 CLI), a target's as its bundle (its workspace host, profile, or auth_type), and in a notebook as the notebook's user.
@@ -54,13 +51,13 @@ from pathlib import Path
 import pg8000.native
 import yaml
 from databricks.sdk import WorkspaceClient
-from databricks.sdk.service.apps import AppAccessControlRequest, AppPermissionLevel
 from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
 from databricks.sdk.service.postgres import Catalog, CatalogCatalogSpec
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 SUBSCRIPTIONS = ROOT / "subscriptions"  # the subscription layer's bundle; --target reads its targets/<env>.yml
+DEFAULT_GROUP = "hl7-subscribers"  # = the bundles' subscriber_group default
 
 
 def tf_output(name: str):
@@ -69,12 +66,9 @@ def tf_output(name: str):
     return json.loads(out.stdout)
 
 
-def role(app: str) -> str:
-    return "app_" + app.replace("-", "_")
-
-
 def credential(app: str) -> str:
-    """The app's UC service credential for its hub (infra/uc.sh creates it with this name)."""
+    """An example app's UC service credential for its hub (infra/uc.sh creates it with this name, ACCESS to the app's
+    service principal)."""
     return f"sub_{app.replace('-', '_')}_eventhubs"
 
 
@@ -93,28 +87,6 @@ def hub_credential(hub: str) -> str:
 
 class ConfigError(ValueError):
     """A configuration the registry can't be built from; the message says what to fix."""
-
-
-# ---------------------------------------------------------------------------------------------------------------------
-# Principals: a service principal is its application ID (what the Apps proxy reports for it); a user is an email.
-_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-
-
-def is_service_principal(principal: str) -> bool:
-    return bool(_UUID.fullmatch(principal))
-
-
-def stored_principal(name: str) -> str:
-    """An app's principal as the registry stores it: an application ID as it is, an email in lowercase (the API
-    matches the caller case-insensitively)."""
-    return name if is_service_principal(name) else name.lower()
-
-
-def can_use(name: str) -> AppAccessControlRequest:
-    """CAN_USE on the Subscription API for an app's principal, a service principal or a user."""
-    if is_service_principal(name):
-        return AppAccessControlRequest(service_principal_name=name, permission_level=AppPermissionLevel.CAN_USE)
-    return AppAccessControlRequest(user_name=name, permission_level=AppPermissionLevel.CAN_USE)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -200,7 +172,6 @@ def read_target(env: str, bundle: Path = SUBSCRIPTIONS) -> tuple[dict, dict]:
     return resolve_variables(values, env, frozenset(lookups - set(values))), target.get("workspace") or {}
 
 
-_APP = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")  # = terraform's validation of subscriber_apps names
 _SOURCE = re.compile(r"[a-z_][a-z0-9_]*")
 
 
@@ -220,41 +191,17 @@ def source_tables(tables: str) -> dict[str, str]:
     return out
 
 
-def _distinct(names) -> list[str]:
-    return list(dict.fromkeys(n.lower() for n in names))
+def silver_tables(catalog: str, schema: str) -> dict[str, str]:
+    """The platform's silver sources and their tables, exactly as the Subscription API resolves them."""
+    from subscription_api import rules  # sqlglot: only the silver path needs it
 
-
-def _target_app(name: str, a: dict, templates: dict, hubs: dict) -> dict:
-    """A target's app in the shape both inputs give: its grant is its own sources and fields plus its templates'."""
-    if not _APP.fullmatch(name):
-        raise ConfigError(f"app {name}: names are lowercase letters, digits, and hyphens")
-    for key in ("principal", "topic", "eventhubs_credential"):
-        if not a.get(key):
-            raise ConfigError(f"app {name}: set its {key}")
-    unknown = [t for t in a.get("templates") or [] if t not in templates]
-    if unknown:
-        raise ConfigError(f"app {name}: templates {unknown} aren't in subscriber_templates")
-    own = {t: {"sources": _distinct(templates[t]["sources"]), "fields": _distinct(templates[t]["fields"])}
-           for t in a.get("templates") or []}  # fmt: skip
-    hub = a.get("subscription_hub") or SHARED_HUB
-    if hub != SHARED_HUB and hub not in hubs:
-        raise ConfigError(f"app {name}: subscription_hub {hub} is neither {SHARED_HUB} nor one of subscriber_hubs")
-    sources = _distinct([*(a.get("sources") or []), *(s for t in own.values() for s in t["sources"])])
-    if not sources:
-        raise ConfigError(f"app {name}: grant it sources, or templates")
-    return {
-        "principal": stored_principal(a["principal"]), "topic": a["topic"],
-        "eventhubs_credential": a["eventhubs_credential"], "subscription_hub": hub, "sources": sources,
-        "fields": _distinct([*(a.get("fields") or []), *(f for t in own.values() for f in t["fields"])]),
-        "templates": own,
-    }  # fmt: skip
+    return rules.tables_in(f"{catalog}.{schema}", rules.SOURCES)
 
 
 @dataclass
 class Config:
     """What the bootstrap builds, from Terraform (the platform's environment) or a target of the subscriptions bundle.
-    apps: name -> {principal, topic, eventhubs_credential, sources, fields (["*"]: every column), templates: {name:
-    {sources, fields}}, subscription_hub}."""
+    Nothing per app: apps register themselves through the API."""
 
     target: str | None  # the subscriptions bundle's target; None: Terraform's
     project: str  # Lakebase project
@@ -262,17 +209,18 @@ class Config:
     database: str
     api_app: str  # the Subscription API's app name
     warehouse: str  # SQL warehouse, by name (warehouse_id, when set, wins)
-    catalog: str  # the apps' view schemas <catalog>.sub_<app>
+    catalog: str  # the hub pipelines' schema's catalog (and the silver tables', when they're the sources)
     schema: str | None  # the platform's silver schema
     hub_schema: str | None  # the hub pipelines' schema, created here (None: the main bundle creates its own)
-    hub_credential: str  # edp_shared's UC service credential
+    hub_credential: str  # edp_shared's UC service credential (Event Hubs Data Sender on the apps' topics)
     registry_catalog: str  # the registry in Unity Catalog ("" skips it)
-    tables: dict  # source -> its table
-    apps: dict
+    tables: dict  # source -> its table: what the group needs SELECT on
+    subscriber_group: str = DEFAULT_GROUP  # the group whose members may subscribe (the API's guide names it)
     hubs: dict = field(default_factory=dict)  # team hubs (subscriber_hubs)
     workspace: dict = field(default_factory=dict)  # a target's workspace block (host, profile, auth_type)
     workspace_id: str | None = None
     warehouse_id: str | None = None
+    examples: dict = field(default_factory=dict)  # Terraform only: the example apps, name -> {principal, topic}
 
     @property
     def branch(self) -> str:
@@ -281,19 +229,16 @@ class Config:
     @classmethod
     def from_terraform(cls, project: str = "hl7-subscriptions") -> "Config":
         catalog, schema = tf_output("catalog"), tf_output("schema")
-        apps = {
-            name: {"principal": a["application_id"], "topic": a["hub"], "eventhubs_credential": credential(name),
-                   "sources": a["sources"], "fields": a["fields"], "templates": a.get("templates") or {},
-                   "subscription_hub": a.get("subscription_hub") or SHARED_HUB}
-            for name, a in tf_output("subscriber_apps").items()
-        }  # fmt: skip
+        examples = {name: {"principal": a["application_id"], "topic": a["hub"]}
+                    for name, a in tf_output("subscriber_apps").items()}  # fmt: skip
         return cls(
             target=None, project=project, endpoint=f"projects/{project}/branches/production/endpoints/primary",
             database="databricks_postgres", api_app=os.environ.get("HL7_API_APP", "hl7-subscriptions-dev"),
             warehouse=os.environ.get("HL7_WAREHOUSE", "Serverless Starter Warehouse"), catalog=catalog, schema=schema,
             hub_schema=None, hub_credential=f"{catalog}_eventhubs", registry_catalog=f"{catalog}_registry",
-            tables={s: f"{catalog}.{schema}.{s}" for s in silver_columns()}, apps=apps,
-            hubs=tf_output("subscriber_hubs"), workspace_id=str(tf_output("workspace_id")),
+            tables=silver_tables(catalog, schema), hubs=tf_output("subscriber_hubs"),
+            subscriber_group=os.environ.get("HL7_SUBSCRIBER_GROUP", DEFAULT_GROUP),
+            workspace_id=str(tf_output("workspace_id")), examples=examples,
         )  # fmt: skip
 
     @classmethod
@@ -301,75 +246,21 @@ class Config:
         v, workspace = read_target(env, bundle)
         if v.get("subscription_hub", SHARED_HUB) != SHARED_HUB:
             raise ConfigError(f"subscription_hub: this bundle deploys {SHARED_HUB}; a team's own hub is hub/'s bundle")
-        hubs, templates = v.get("subscriber_hubs") or {}, v.get("subscriber_templates") or {}
-        apps = {n: _target_app(n, a or {}, templates, hubs) for n, a in (v.get("subscriber_apps") or {}).items()}
         tables = source_tables(v.get("subscription_tables") or "")
         if not tables:  # none of your own: the hub reads the platform's silver, <catalog>.<schema>.<source>
-            tables = {s: f"{v['catalog']}.{v['schema']}.{s}" for a in apps.values() for s in a["sources"]}
-        for name, a in apps.items():
-            unknown = [s for s in a["sources"] if s not in tables]
-            if unknown:
-                raise ConfigError(f"app {name}: sources {unknown} aren't in subscription_tables ({', '.join(tables)})")
+            tables = silver_tables(v["catalog"], v["schema"])
         return cls(
             target=env, project=v["registry_project"], endpoint=v["registry_endpoint"], database=v["registry_database"],
             api_app=v["subscription_api_app"], warehouse=v["warehouse"], warehouse_id=v.get("warehouse_id"),
             catalog=v["catalog"], schema=v.get("schema"), hub_schema=v["hub_schema"],
-            hub_credential=v["hub_service_credential"], registry_catalog=v.get("registry_catalog") or "",
-            tables=tables, apps=apps, hubs=hubs, workspace=workspace,
+            hub_credential=v["hub_service_credential"], registry_catalog="", tables=tables,
+            subscriber_group=v.get("subscriber_group") or DEFAULT_GROUP, hubs=v.get("subscriber_hubs") or {},
+            workspace=workspace,
         )  # fmt: skip
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Grants and views: what each app may read.
-
-
-def silver_columns() -> dict[str, list[str]]:
-    """The platform's silver sources and their columns (hl7rt's schemas), for Terraform's path."""
-    from hl7rt.subscriptions import SOURCES  # pyspark: only this path needs it
-
-    return {source: [c.name for c in schema] for source, schema in SOURCES.items()}
-
-
-def table_columns(w, tables: dict[str, str]) -> dict[str, list[str]]:
-    """Each source table's columns, from Unity Catalog, for a target's path."""
-    out = {}
-    for source, table in tables.items():
-        try:
-            out[source] = [c.name for c in w.tables.get(table.replace("`", "")).columns or []]
-        except Exception as e:  # noqa: BLE001 - not found, or not yours to read
-            raise ConfigError(f"source {source}: can't read table {table}: {e}") from None
-    return out
-
-
-def granted(fields: list[str], sources: list[str], columns: dict[str, list[str]]) -> list[str]:
-    """A grant's columns as the registry stores them (lowercase, as rules name them): the ones it names, or for "*"
-    every column of its sources, in their tables' order."""
-    return _distinct([c for s in sources for c in columns[s]] if "*" in fields else fields)
-
-
-def view_sql(views: str, source: str, table: str, columns: list[str], fields: list[str]) -> str:
-    """An app's view of one source: the table's columns it's granted (every one for "*"), in the table's order."""
-    grant = {f.lower() for f in fields}
-    cols = [c for c in columns if "*" in grant or c.lower() in grant]
-    if not cols:
-        raise ConfigError(f"{views}.{source}: none of {sorted(grant)} is a column of {table}")
-    quoted = ", ".join("`" + c.replace("`", "``") + "`" for c in cols)
-    return f"CREATE OR REPLACE VIEW {views}.{source} AS SELECT {quoted} FROM {table}"
-
-
-def _with_grants(a: dict, columns: dict[str, list[str]]) -> dict:
-    """An app with its grant's and its templates' columns named ("*" expanded)."""
-    templates = {t: {"sources": s["sources"], "fields": granted(s["fields"], s["sources"], columns)}
-                 for t, s in a["templates"].items()}  # fmt: skip
-    return {**a, "fields": granted(a["fields"], a["sources"], columns), "templates": templates}
-
-
-def _views(app: str, catalog: str) -> str:
-    return f"{catalog}.sub_{app.replace('-', '_')}"  # = the Subscription API's schema for the app
-
-
-# ---------------------------------------------------------------------------------------------------------------------
-# The registry: hubs and apps.
+# The registry: hubs.
 
 
 def _login(db, principal: str):
@@ -396,11 +287,12 @@ def _hub_grants(db, hub: str, principal: str, me: str):
     db.run(f'GRANT {r} TO "{principal}"')
 
 
-def onboard_hubs(db, hubs: dict, apps: dict, me: str, catalog: str, shared_credential: str | None = None) -> list[str]:
-    """Register the subscription hubs and which one serves each app's realtime rules: edp_shared (the platform's, run
-    as the deployer `me`, which also runs every app's deferred rules; it writes with `shared_credential`, by default
-    <catalog>_eventhubs) and each team hub of terraform var subscriber_hubs. Apps move before a hub that's gone from the
-    config is deleted. Returns what it did, a line each."""
+def onboard_hubs(db, hubs: dict, me: str, catalog: str, shared_credential: str | None = None) -> list[str]:
+    """Register the subscription hubs: edp_shared (the platform's, run as the deployer `me`, which also runs every app's
+    deferred rules; it writes with `shared_credential`, by default <catalog>_eventhubs) and each team hub of terraform
+    var subscriber_hubs. Which hub serves an app is the registry's (apps.hub: edp_shared for a new app; the platform
+    moves one with UPDATE): a hub gone from the config has its apps moved back to edp_shared, then is deleted. Returns
+    what it did, a line each."""
     done = []
     db.run(
         "INSERT INTO subscription_registry.hubs (name, principal, eventhubs_credential, runs_deferred) "
@@ -413,59 +305,15 @@ def onboard_hubs(db, hubs: dict, apps: dict, me: str, catalog: str, shared_crede
                c=hub_credential(name), m=h.get("max_enabled_rules", 2000))  # fmt: skip
         _hub_grants(db, name, h["application_id"], me)
         done.append(f"ok       hub {name} runs as {h['application_id']} ({hub_role(name)}, {hub_credential(name)})")
-    for app, a in apps.items():
-        hub = a.get("subscription_hub") or SHARED_HUB
-        for (moved,) in db.run(
-            "UPDATE subscription_registry.apps SET hub = :h WHERE app_role = :r AND hub <> :h RETURNING app_name",
-            h=hub, r=role(app),
-        ):  # fmt: skip
-            done.append(f"moved    app {moved} to hub {hub}")
-    for (gone,) in db.run(
-        "DELETE FROM subscription_registry.hubs WHERE name <> ALL (CAST(:k AS text[])) RETURNING name",
-        k=[SHARED_HUB, *hubs],
-    ):
-        db.run(f"DROP ROLE IF EXISTS {hub_role(gone)}")
-        done.append(f"removed  hub {gone} (no longer in subscriber_hubs)")
-    return done
-
-
-def onboard_apps(db, apps: dict) -> list[str]:
-    """Each app's NOLOGIN role (in `subscriber`, usable only by the Subscription API), its binding (principal, topic,
-    credential, grant), and its data templates; `apps` name their columns (no "*"). Apps no longer configured lose
-    their binding. Returns what it removed, a line each."""
-    done = [
-        f"removed  app {gone} (no longer in subscriber_apps, or its old binding)"
-        for (gone,) in db.run(
-            "DELETE FROM subscription_registry.apps WHERE app_role <> ALL (CAST(:k AS text[])) RETURNING app_name",
-            k=[role(n) for n in apps],
-        )
-    ]
-    for name, a in apps.items():
-        r = role(name)
-        db.run(f"DO $$ BEGIN CREATE ROLE {r} NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$")
-        db.run(f"GRANT subscriber TO {r}")
-        db.run(f"GRANT {r} TO subscription_service")
-        db.run(
-            "INSERT INTO subscription_registry.apps (app_role, app_name, destination_topic, allowed_sources, "
-            "allowed_fields, service_principal, eventhubs_credential) "
-            "VALUES (:r, :n, :t, CAST(:s AS text[]), CAST(:f AS text[]), :sp, :c) "
-            "ON CONFLICT (app_role) DO UPDATE SET app_name = excluded.app_name, "
-            "destination_topic = excluded.destination_topic, allowed_sources = excluded.allowed_sources, "
-            "allowed_fields = excluded.allowed_fields, service_principal = excluded.service_principal, "
-            "eventhubs_credential = excluded.eventhubs_credential",
-            r=r, n=name, t=a["topic"], s=a["sources"], f=a["fields"], sp=stored_principal(a["principal"]),
-            c=a["eventhubs_credential"],
-        )  # fmt: skip
-        templates = a.get("templates") or {}
-        db.run("DELETE FROM subscription_registry.templates WHERE app_role = :r AND name <> ALL (CAST(:k AS text[]))",
-               r=r, k=list(templates))  # fmt: skip
-        for t, spec in templates.items():
-            db.run(
-                "INSERT INTO subscription_registry.templates (app_role, name, sources, fields) "
-                "VALUES (:r, :n, CAST(:s AS text[]), CAST(:f AS text[])) ON CONFLICT (app_role, name) "
-                "DO UPDATE SET sources = excluded.sources, fields = excluded.fields",
-                r=r, n=t, s=spec["sources"], f=spec["fields"],
-            )  # fmt: skip
+    gone = [n for (n,) in db.run("SELECT name FROM subscription_registry.hubs WHERE name <> ALL (CAST(:k AS text[]))",
+                                 k=[SHARED_HUB, *hubs])]  # fmt: skip
+    for hub in gone:
+        for (moved,) in db.run("UPDATE subscription_registry.apps SET hub = :s WHERE hub = :h RETURNING app_name",
+                               s=SHARED_HUB, h=hub):  # fmt: skip
+            done.append(f"moved    app {moved} to hub {SHARED_HUB} (hub {hub} is gone)")
+        db.run("DELETE FROM subscription_registry.hubs WHERE name = :n", n=hub)
+        db.run(f"DROP ROLE IF EXISTS {hub_role(hub)}")
+        done.append(f"removed  hub {hub} (no longer in subscriber_hubs)")
     return done
 
 
@@ -494,19 +342,6 @@ def sql(w, warehouse_id: str, statement: str):
         r = w.statement_execution.get_statement(r.statement_id)
     if r.status.state.value != "SUCCEEDED":
         sys.exit(f"error: {statement[:80]}...: {r.status.error.message if r.status.error else r.status.state}")
-
-
-def grant_credential(w, warehouse_id: str, credential: str, principal: str) -> str | None:
-    """ACCESS on a UC service credential: what the Subscription API issues an app's topic token with, so the app needs
-    none. None, or why it couldn't be granted (only the credential's owner, a manager, or a metastore admin can)."""
-    statement = f"GRANT ACCESS ON SERVICE CREDENTIAL `{credential}` TO `{principal}`"
-    r = w.statement_execution.execute_statement(warehouse_id=warehouse_id, statement=statement, wait_timeout="50s")
-    while r.status.state.value in ("PENDING", "RUNNING"):
-        time.sleep(1)
-        r = w.statement_execution.get_statement(r.statement_id)
-    if r.status.state.value == "SUCCEEDED":
-        return None
-    return (r.status.error.message if r.status.error else r.status.state.value).strip().splitlines()[0]
 
 
 def client(config: Config) -> WorkspaceClient:
@@ -575,8 +410,8 @@ def _registry_catalog(w, config: Config):
 
 
 def before_deploy(w, config: Config):
-    """What the bundle's resources need before they deploy: the Lakebase project and registry, the apps (roles,
-    bindings, templates, views), the hubs, and the hub pipelines' schema."""
+    """What the bundle's resources need before they deploy: the Lakebase project and registry, the hubs, and the hub
+    pipelines' schema. Nothing per app."""
     api = w.api_client
     try:
         w.postgres.get_project(name=f"projects/{config.project}")
@@ -602,7 +437,8 @@ def before_deploy(w, config: Config):
             print("removed  Lakebase Data API (the Subscription API is the only way in)")
         except Exception:  # noqa: BLE001 - not enabled
             print("ok       Lakebase Data API off")
-        # Roles from the Data API design: SP-named roles in `subscriber`, usable by the Data API's `authenticator`.
+        # Roles from the Data API design: SP-named roles in `subscriber`, usable by the Data API's `authenticator`. The
+        # apps' own roles (app_<key>, which the API creates on first contact) stay.
         members = (
             "SELECT r.rolname FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member "
             "JOIN pg_roles g ON g.oid = m.roleid WHERE g.rolname = :g AND r.rolname !~ '^app_' AND r.rolname <> :me"
@@ -616,33 +452,13 @@ def before_deploy(w, config: Config):
         ):
             db.run(f'REVOKE "{old}" FROM authenticator')
             print(f"revoked  {old} from the Data API's authenticator")
-        hub_principals = {h["application_id"] for h in config.hubs.values()}  # a team hub's SP logs in as itself
-        for a in config.apps.values():  # apps never log in to the registry: drop an old login role (an SP's only)
-            p = a["principal"]
-            if p in hub_principals or not is_service_principal(p):
-                continue
-            if db.run("SELECT 1 FROM pg_roles WHERE rolname = :r", r=p):
-                db.run(f'DROP ROLE "{p}"')
-                print(f"dropped  {p} (an app's old login role; apps reach the registry only via the API)")
 
         if config.registry_catalog:
             _registry_catalog(w, config)
 
+        # Subscription hubs: edp_shared and the team hubs (bring your own hub).
         wid = warehouse_id(w, config)
-        columns = silver_columns() if config.target is None else table_columns(w, config.tables)
-        apps = {name: _with_grants(a, columns) for name, a in config.apps.items()}
-        for line in onboard_apps(db, apps):
-            print(line)
-        for name, a in apps.items():
-            views = _views(name, config.catalog)
-            sql(w, wid, f"CREATE SCHEMA IF NOT EXISTS {views} COMMENT 'Views {name} may subscribe to'")
-            for source in a["sources"]:
-                sql(w, wid, view_sql(views, source, config.tables[source], columns[source], a["fields"]))
-            print(f"ok       app {name} ({a['principal']}) -> {a['topic']}; views {views}; "
-                  f"templates {sorted(a['templates']) or 'none'}")  # fmt: skip
-
-        # Subscription hubs: edp_shared and the team hubs (bring your own hub), and which one serves each app.
-        for line in onboard_hubs(db, config.hubs, config.apps, me, config.catalog, config.hub_credential):
+        for line in onboard_hubs(db, config.hubs, me, config.catalog, config.hub_credential):
             print(line)
         grant_hub_workspace(w, wid, config.catalog, config.hubs, config.project)
         if config.hub_schema:
@@ -655,9 +471,42 @@ def before_deploy(w, config: Config):
         write_example_settings(config, host)
 
 
+def admin_grants(config: Config, warehouse_id: str, hub_identity: str) -> list[str]:
+    """The grants an admin makes once, as copy-paste: what members of the subscribers group need to subscribe (the API
+    compiles their rules as them), and what the hub's identity needs to read the tables and write the apps' topics. The
+    bootstrap doesn't run them: the tables' owner (or a metastore admin) does, and they outlive any redeploy."""
+    group, tables = config.subscriber_group, sorted(config.tables.values())
+    schemas = sorted({t.rsplit(".", 1)[0] for t in tables})
+    catalogs = sorted({s.split(".", 1)[0] for s in schemas})
+    lines = [
+        f"-- 1. Members of `{group}` may subscribe to the configured tables (add each subscriber's service "
+        "principal, or user, to the group):"
+    ]
+    lines += [f"GRANT USE CATALOG ON CATALOG {c} TO `{group}`;" for c in catalogs]
+    lines += [f"GRANT USE SCHEMA ON SCHEMA {s} TO `{group}`;" for s in schemas]
+    lines += [f"GRANT SELECT ON TABLE {t} TO `{group}`;" for t in tables]
+    lines += [
+        f"-- 2. `{group}` may run SQL on the API's warehouse (it compiles rules there, as the caller):",
+        f"databricks permissions update warehouses {warehouse_id} --json "
+        f'\'{{"access_control_list": [{{"group_name": "{group}", "permission_level": "CAN_USE"}}]}}\'',
+        f"-- 3. `{group}` holds the Databricks SQL access entitlement (Settings > Identity and access > Groups > "
+        f"{group} > Entitlements), or its members can't compile anything (CALLER_CANNOT_COMPILE).",
+        "-- 4. Each subscriber holds ACCESS on its own service credential (Event Hubs Data Receiver on its own topic):"
+        " databricks grants update credential <its credential> --json "
+        '\'{"changes": [{"principal": "<its principal>", "add": ["ACCESS"]}]}\'',
+        f"-- 5. The hub ({SHARED_HUB}) runs as {hub_identity}: it reads the tables and writes the apps' topics with "
+        f"{config.hub_credential} (Event Hubs Data Sender):",
+    ]
+    lines += [f"GRANT SELECT ON TABLE {t} TO `{hub_identity}`;" for t in tables]
+    lines.append(f"databricks grants update credential {config.hub_credential} --json "
+                 f"'{{\"changes\": [{{\"principal\": \"{hub_identity}\", \"add\": [\"ACCESS\"]}}]}}'")  # fmt: skip
+    return lines
+
+
 def after_deploy(w, config: Config):
-    """What needs the deployed Subscription API: its service principal acts for the onboarded apps and reads their
-    views, and each app's principal may call it. Skipped, saying so, until the app exists."""
+    """What needs the deployed Subscription API: its service principal acts for the registered apps (it joins
+    subscription_service). Then the admin grants, printed: the bootstrap grants nothing per app. Skipped, saying so,
+    until the app exists."""
     try:
         api_app = w.apps.get(config.api_app)
     except Exception:  # noqa: BLE001 - not deployed yet
@@ -674,22 +523,11 @@ def after_deploy(w, config: Config):
         db.run(f'GRANT subscription_service TO "{api_sp}"')
     finally:
         db.close()
-    print(f"ok       Subscription API {config.api_app} ({api_sp}) acts for onboarded apps; {api_app.url}")
-    wid = warehouse_id(w, config)
-    for name, a in config.apps.items():
-        views = _views(name, config.catalog)
-        sql(w, wid, f"GRANT USE CATALOG ON CATALOG {config.catalog} TO `{api_sp}`")
-        sql(w, wid, f"GRANT USE SCHEMA, SELECT ON SCHEMA {views} TO `{api_sp}`")
-        if a["principal"] != me.lower():  # you manage the app already: CAN_USE would only add noise to your grant
-            w.apps.update_permissions(config.api_app, access_control_list=[can_use(a["principal"])])
-        print(f"ok       app {name}: {a['principal']} may call {config.api_app}, which reads {views}")
-        cred = a["eventhubs_credential"]
-        error = grant_credential(w, wid, cred, api_sp)
-        if error:
-            print(f"NEEDS    GRANT ACCESS ON SERVICE CREDENTIAL `{cred}` TO `{api_sp}` (by the credential's owner or a "
-                  f"metastore admin): until then the API can't issue app {name}'s topic token ({error})")  # fmt: skip
-        else:
-            print(f"ok       app {name}: {config.api_app} issues its topic token from {cred} (the app needs no grant)")
+    print(f"ok       Subscription API {config.api_app} ({api_sp}) acts for the apps that register; {api_app.url}")
+    print(f"ADMIN    once, as the tables' owner or a metastore admin (the API compiles every rule as its caller, so "
+          f"members of `{config.subscriber_group}` subscribe to what they can read):")  # fmt: skip
+    for line in admin_grants(config, warehouse_id(w, config), me):
+        print(f"         {line}")
 
 
 def bootstrap(config: Config, before: bool = True, after: bool = True, w=None):
@@ -701,39 +539,59 @@ def bootstrap(config: Config, before: bool = True, after: bool = True, w=None):
         after_deploy(w, config)
 
 
-def write_example_settings(config: Config, host: str):
-    """examples/subscribers' settings for the platform's apps (Terraform's path only)."""
-    catalog, schema, apps = config.catalog, config.schema, config.apps
-    data_api_url = f"https://{host}/api/2.0/workspace/{config.workspace_id}/rest/{config.database}"  # the old bypass
-    out = ROOT / "examples/subscribers/apps"
+def example_settings(config: Config, name: str, host: str) -> str:
+    """examples/subscribers/apps/<name>.properties: the app's destination (the Event Hub and credential Terraform and
+    infra/uc.sh made for it) and the e2e's settings. The e2e's "another app's topic" is another example app's, when
+    there is one (else that check prints SKIP)."""
+    catalog, schema, apps = config.catalog, config.schema, config.examples
+    others = sorted(a["topic"] for n, a in apps.items() if n != name)
+    taken = f"e2e.taken_topic          = {others[0]}\n" if others else ""
+    return (
+        "# Written by `make registry` (rewritten every run). No secrets: the profile holds the SP's credentials.\n"
+        f"# Self-service: this service principal must be a member of `{config.subscriber_group}` (SELECT on the\n"
+        "# silver tables, CAN USE on the API's App and its warehouse, the databricks-sql-access entitlement) and\n"
+        "# holds ACCESS on its own credential below (make uc grants it). Its first declare registers it with this\n"
+        "# destination.\n"
+        f"databricks.profile       = {name}\n"
+        f"api.app                  = {config.api_app}\n"
+        f"destination.topic        = {apps[name]['topic']}\n"
+        f"destination.credential   = {credential(name)}\n"
+        "# E2E checks (--e2e): all must be refused to this app.\n"
+        f"e2e.forbidden_credential = {config.hub_credential}\n"
+        f"e2e.forbidden_topic      = {catalog}.{schema}.silver_observations\n"
+        f"{taken}"
+        f"e2e.forbidden_table      = {catalog}.{schema}.bronze_hl7\n"
+        f"e2e.own_topic            = {apps[name]['topic']}\n"
+        f"e2e.data_api_url         = {data_api_url(config, host)}\n"
+    )
+
+
+def data_api_url(config: Config, host: str) -> str:
+    """The Lakebase Data API URL apps used before the Subscription API (the e2e proves it's gone)."""
+    return f"https://{host}/api/2.0/workspace/{config.workspace_id}/rest/{config.database}"
+
+
+def write_example_settings(config: Config, host: str, root: Path = ROOT):
+    """examples/subscribers' settings for the platform's example apps (Terraform's path only), and the subscriber
+    bundle's variables (examples/subscribers/java/databricks.yml, the workspace E2E job) for the first app."""
+    out = root / "examples/subscribers/apps"
     out.mkdir(exist_ok=True)
-    for name in apps:
-        (out / f"{name}.properties").write_text(
-            "# Written by `make registry` (rewritten every run). No secrets: the profile holds the SP's credentials.\n"
-            "# The app needs only these two: it looks up the API's URL by app name, then gets its topic and\n"
-            "# Event Hubs connection from the API.\n"
-            f"# Its realtime rules run on subscription hub {apps[name].get('subscription_hub') or SHARED_HUB}.\n"
-            f"databricks.profile   = {name}\n"
-            f"api.app              = {config.api_app}\n"
-            "# E2E checks (--e2e): all must be refused to this app.\n"
-            f"e2e.forbidden_credential = {catalog}_eventhubs\n"
-            f"e2e.forbidden_topic      = {catalog}.{schema}.silver_observations\n"
-            f"e2e.own_topic            = {apps[name]['topic']}\n"
-            f"e2e.base_schema          = {catalog}.{schema}\n"
-            f"e2e.data_api_url         = {data_api_url}\n"
-        )
+    for name in config.examples:
+        (out / f"{name}.properties").write_text(example_settings(config, name, host))
         print(f"wrote    examples/subscribers/apps/{name}.properties")
-    # The subscriber bundle (examples/subscribers/java/databricks.yml, the workspace E2E job) for the first app.
-    if apps:
-        name, a = sorted(apps.items())[0]
-        overrides = ROOT / "examples/subscribers/java/.databricks/bundle/dev/variable-overrides.json"
+    if config.examples:
+        name, a = sorted(config.examples.items())[0]
+        others = sorted(x["topic"] for n, x in config.examples.items() if n != name)
+        overrides = root / "examples/subscribers/java/.databricks/bundle/dev/variable-overrides.json"
         overrides.parent.mkdir(parents=True, exist_ok=True)
         overrides.write_text(json.dumps({
             "app": name, "app_id": a["principal"], "api_app": config.api_app,
-            "forbidden_credential": f"{catalog}_eventhubs",
-            "forbidden_topic": f"{catalog}.{schema}.silver_observations",
-            "own_topic": a["topic"],
-            "base_schema": f"{catalog}.{schema}", "data_api_url": data_api_url,
+            "destination_topic": a["topic"], "destination_credential": credential(name),
+            "forbidden_credential": config.hub_credential,
+            "forbidden_topic": f"{config.catalog}.{config.schema}.silver_observations",
+            "taken_topic": others[0] if others else "",
+            "forbidden_table": f"{config.catalog}.{config.schema}.bronze_hl7",
+            "data_api_url": data_api_url(config, host),
         }, indent=2))  # fmt: skip
         print(f"wrote    examples/subscribers/java/.databricks/bundle/dev/variable-overrides.json ({name})")
 

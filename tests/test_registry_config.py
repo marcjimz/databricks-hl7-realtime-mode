@@ -1,8 +1,10 @@
 """infra/registry.py's two inputs: Terraform's outputs (the platform's dev environment, `make registry`) or a target
 file of the subscription layer's bundle (subscriptions/targets/<env>.yml, read as the Databricks CLI reads it), and the
-pure parts of what it then creates: each app's grant, views, and API access."""
+pure parts of what it then produces: nothing per app (apps register themselves), the admin grants it prints, and the
+example apps' settings on dev."""
 
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -35,11 +37,11 @@ def test_references_resolve_through_each_other_and_the_target(registry):
 
 def test_a_whole_reference_keeps_its_type_and_complex_values_resolve_inside(registry):
     values = {"n": 2, "count": "${var.n}", "label": "x${var.n}", "on": True, "flag": "is ${var.on}",
-              "apps": {"a": {"topic": "${var.catalog}.a", "fields": ["${var.catalog}"]}}, "catalog": "c",
-              "copy": "${var.apps}", "first": "${var.apps.a.topic}"}  # fmt: skip
+              "hubs": {"a": {"topic": "${var.catalog}.a", "fields": ["${var.catalog}"]}}, "catalog": "c",
+              "copy": "${var.hubs}", "first": "${var.hubs.a.topic}"}  # fmt: skip
     got = registry.resolve_variables(values, "t")
     assert got["count"] == 2 and got["label"] == "x2" and got["flag"] == "is true"
-    assert got["apps"] == {"a": {"topic": "c.a", "fields": ["c"]}} == got["copy"]
+    assert got["hubs"] == {"a": {"topic": "c.a", "fields": ["c"]}} == got["copy"]
     assert got["first"] == "c.a"
 
 
@@ -70,16 +72,16 @@ DECLARED = {
     "credential": {"default": "${var.catalog}_eventhubs"},
     "warehouse": {"default": "Starter"},
     "warehouse_id": {"lookup": {"warehouse": "${var.warehouse}"}},
-    "apps": {"type": "complex", "default": {}},
+    "hubs": {"type": "complex", "default": {}},
 }
 
 
 def test_a_target_overrides_the_defaults_in_either_form_and_lookups_are_left_out(registry, tmp_path):
     bundle = _bundle(tmp_path, DECLARED, {"catalog": {"default": "c"}, "warehouse": "Mine",
-                                          "apps": {"a": {"principal": SP}}})  # fmt: skip
+                                          "hubs": {"a": {"application_id": SP}}})  # fmt: skip
     variables, workspace = registry.read_target("lab", bundle)
     assert variables == {"catalog": "c", "app": "api-lab", "credential": "c_eventhubs", "warehouse": "Mine",
-                         "apps": {"a": {"principal": SP}}}  # fmt: skip
+                         "hubs": {"a": {"application_id": SP}}}  # fmt: skip
     assert workspace == {"host": "https://h"}
 
 
@@ -106,16 +108,8 @@ BUNDLE = yaml.safe_load((ROOT / "subscriptions/databricks.yml").read_text())["va
 
 
 def _target(tmp_path, registry, **overrides):
-    lab_values = {"sources": ["epic_realtime"], "fields": ["patient_id", "value"]}
     variables = {"catalog": "lab", "eh_namespace": "ns", "eh_service_credential": "lab_hub_eh",
-                 "subscription_tables": "main.clinical.epic_realtime, `main`.clinical.adt_events",
-                 "subscriber_templates": {"lab-values": lab_values},
-                 "subscriber_apps": {
-                     "notebook-test": {"principal": "You@Example.com", "topic": "t1", "eventhubs_credential": "c1",
-                                       "sources": ["adt_events"], "fields": ["Patient_ID", "msg_type"],
-                                       "templates": ["lab-values"]},
-                     "lab-alerts": {"principal": SP, "topic": "t2", "eventhubs_credential": "c2",
-                                    "sources": ["epic_realtime"], "fields": ["*"]}}}  # fmt: skip
+                 "subscription_tables": "main.clinical.epic_realtime, `main`.clinical.adt_events"}  # fmt: skip
     variables.update(overrides)
     return registry.Config.from_target("lab", _bundle(tmp_path, BUNDLE, variables))
 
@@ -130,45 +124,20 @@ def test_a_target_configures_the_registry_from_the_bundles_own_variables(registr
     assert (config.catalog, config.hub_schema, config.hub_credential) == ("lab", "hl7_subscriptions", "lab_hub_eh")
     assert config.registry_catalog == "" and config.hubs == {} and config.workspace == {"host": "https://h"}
     assert config.tables == {"epic_realtime": "main.clinical.epic_realtime", "adt_events": "`main`.clinical.adt_events"}
+    assert config.subscriber_group == "hl7-subscribers", "the bundle's default: the API's guide names the same group"
+    assert config.examples == {} and not hasattr(config, "apps"), "nothing per app: apps register themselves"
+
+
+def test_the_group_is_the_targets_when_it_names_one(registry, tmp_path):
+    assert _target(tmp_path / "1", registry, subscriber_group="clinical-apps").subscriber_group == "clinical-apps"
+    assert _target(tmp_path / "2", registry, subscriber_group="").subscriber_group == "hl7-subscribers", "the default"
 
 
 @pytest.mark.parametrize("tables", ["main.clinical.Epic_Realtime", "clinical.epic_realtime", "a.b.c, x.y.c"])
 def test_a_source_is_a_tables_lowercase_name_once(registry, tmp_path, tables):
     """Rules name their source in lowercase (identifiers are case-insensitive), as Unity Catalog stores table names."""
     with pytest.raises(registry.ConfigError, match="subscription_tables"):
-        _target(tmp_path, registry, subscription_tables=tables, subscriber_apps={})
-
-
-def test_an_apps_grant_is_its_own_plus_its_templates_as_in_terraform(registry, tmp_path):
-    apps = _target(tmp_path, registry).apps
-    assert apps["notebook-test"] == {
-        "principal": "you@example.com",  # a user: its email, lowercase (the API matches callers case-insensitively)
-        "topic": "t1", "eventhubs_credential": "c1", "subscription_hub": "edp_shared",
-        "sources": ["adt_events", "epic_realtime"], "fields": ["patient_id", "msg_type", "value"],
-        "templates": {"lab-values": {"sources": ["epic_realtime"], "fields": ["patient_id", "value"]}},
-    }  # fmt: skip
-    assert apps["lab-alerts"]["principal"] == SP and apps["lab-alerts"]["fields"] == ["*"]
-
-
-@pytest.mark.parametrize(
-    "app, error",
-    [
-        ({"sources": ["nope"]}, "nope"),  # not one of subscription_tables
-        ({"templates": ["nope"]}, "nope"),
-        ({"subscription_hub": "bu_lab"}, "bu_lab"),  # not edp_shared or one of subscriber_hubs
-        ({"principal": ""}, "principal"),
-        ({"topic": None}, "topic"),
-    ],
-)
-def test_an_app_the_registry_cant_onboard_is_refused_by_name(registry, tmp_path, app, error):
-    base = {"principal": SP, "topic": "t", "eventhubs_credential": "c", "sources": ["epic_realtime"], "fields": ["a"]}
-    with pytest.raises(registry.ConfigError, match=f"bad-app.*{error}"):
-        _target(tmp_path, registry, subscriber_apps={"bad-app": {**base, **app}})
-
-
-def test_an_app_name_must_be_a_registry_name(registry, tmp_path):
-    with pytest.raises(registry.ConfigError, match="Bad_App"):
-        _target(tmp_path, registry, subscriber_apps={"Bad_App": {}})
+        _target(tmp_path, registry, subscription_tables=tables)
 
 
 def test_this_bundle_deploys_edp_shared_only(registry, tmp_path):
@@ -176,29 +145,43 @@ def test_this_bundle_deploys_edp_shared_only(registry, tmp_path):
         _target(tmp_path, registry, subscription_hub="bu_lab")
 
 
-def test_without_tables_an_apps_sources_are_the_platforms_silver_tables(registry, tmp_path):
-    apps = {"a": {"principal": SP, "topic": "t", "eventhubs_credential": "c", "sources": ["silver_orders"],
-                  "fields": ["patient_id"]}}  # fmt: skip
-    config = _target(tmp_path, registry, subscription_tables="", schema="silver", subscriber_apps=apps)
-    assert config.tables == {"silver_orders": "lab.silver.silver_orders"}
+def test_without_tables_the_sources_are_the_platforms_silver_tables(registry, tmp_path):
+    """As the Subscription API resolves them (rules.tables_in), so the printed grants name the tables rules compile
+    against."""
+    from subscription_api import rules
+
+    config = _target(tmp_path, registry, subscription_tables="", schema="silver")
+    assert config.tables == rules.tables_in("lab.silver", rules.SOURCES)
+    assert config.tables["silver_orders"] == "lab.silver.silver_orders" and len(config.tables) == 5
+
+
+def test_a_target_may_name_team_hubs(registry, tmp_path):
+    hubs = {"bu_lab": {"application_id": SP, "max_enabled_rules": 500}}
+    assert _target(tmp_path, registry, subscriber_hubs=hubs).hubs == hubs
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# The dev path: Terraform's outputs, as before.
+# The dev path: Terraform's outputs, as before (its example apps are a dev convenience: settings files, no platform
+# state).
 
 TF = {
     "catalog": "cat",
     "schema": "hl7_realtime",
     "workspace_id": 1234,
     "subscriber_hubs": {"bu_demo": {"application_id": "sp-hub", "max_enabled_rules": 500}},
-    "subscriber_apps": {"app-a": {"application_id": SP, "hub": "cat.subscribers.app-a", "sources": ["silver_orders"],
-                                  "fields": ["patient_id"], "templates": {}, "subscription_hub": "bu_demo"}},
+    "subscriber_apps": {
+        "app-a": {"application_id": SP, "hub": "cat.subscribers.app-a", "sources": ["silver_orders"],
+                  "fields": ["patient_id"], "templates": {}, "subscription_hub": "bu_demo"},
+        "app-b": {"application_id": "0b1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", "hub": "cat.subscribers.app-b",
+                  "sources": [], "fields": [], "templates": {}, "subscription_hub": "edp_shared"},
+    },
 }  # fmt: skip
 
 
 def test_the_dev_path_still_reads_terraform(registry, monkeypatch):
     monkeypatch.setattr(registry, "tf_output", TF.__getitem__)
     monkeypatch.delenv("HL7_API_APP", raising=False)
+    monkeypatch.delenv("HL7_SUBSCRIBER_GROUP", raising=False)
     config = registry.Config.from_terraform("hl7-subscriptions")
     assert config.target is None and config.workspace_id == "1234"
     assert (config.catalog, config.schema, config.hub_schema) == ("cat", "hl7_realtime", None)
@@ -206,83 +189,132 @@ def test_the_dev_path_still_reads_terraform(registry, monkeypatch):
     assert (config.api_app, config.warehouse) == ("hl7-subscriptions-dev", "Serverless Starter Warehouse")
     assert (config.hub_credential, config.registry_catalog) == ("cat_eventhubs", "cat_registry")
     assert config.tables["silver_orders"] == "cat.hl7_realtime.silver_orders" and len(config.tables) == 5
-    assert config.hubs == TF["subscriber_hubs"]
-    assert config.apps == {"app-a": {
-        "principal": SP, "topic": "cat.subscribers.app-a", "eventhubs_credential": "sub_app_a_eventhubs",
-        "sources": ["silver_orders"], "fields": ["patient_id"], "templates": {}, "subscription_hub": "bu_demo",
-    }}  # fmt: skip
+    assert config.hubs == TF["subscriber_hubs"] and config.subscriber_group == "hl7-subscribers"
+    assert config.examples == {
+        "app-a": {"principal": SP, "topic": "cat.subscribers.app-a"},
+        "app-b": {"principal": TF["subscriber_apps"]["app-b"]["application_id"], "topic": "cat.subscribers.app-b"},
+    }, "only what the settings files need"  # fmt: skip
+    assert not hasattr(config, "apps"), "Terraform's sources, fields, and templates aren't platform state any more"
 
 
-def test_the_dev_path_names_the_api_app_from_the_environment(registry, monkeypatch):
+def test_the_dev_path_names_the_api_app_and_the_group_from_the_environment(registry, monkeypatch):
     monkeypatch.setattr(registry, "tf_output", TF.__getitem__)
     monkeypatch.setenv("HL7_API_APP", "hl7-subscriptions-qa")
-    assert registry.Config.from_terraform("p").api_app == "hl7-subscriptions-qa"
+    monkeypatch.setenv("HL7_SUBSCRIBER_GROUP", "qa-subscribers")
+    config = registry.Config.from_terraform("p")
+    assert (config.api_app, config.subscriber_group) == ("hl7-subscriptions-qa", "qa-subscribers")
 
 
-def test_the_dev_paths_columns_are_silvers_own(registry):
-    from hl7rt.subscriptions import SOURCES
+def test_the_dev_paths_tables_are_the_apis_silver_tables(registry):
+    from subscription_api import rules
 
-    columns = registry.silver_columns()
-    assert columns == {s: [c.name for c in schema] for s, schema in SOURCES.items()}
+    assert registry.silver_tables("cat", "s") == rules.tables_in("cat.s", rules.SOURCES)
+    assert set(registry.silver_tables("cat", "s")) == set(rules.SOURCES)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# What the registry creates from a grant: pure functions.
-
-COLUMNS = ["patient_id", "Msg_Type", "patient_point_of_care", "raw `odd` name"]
+# What the bootstrap produces: the admin grants (printed, never run) and the example apps' settings. Pure functions.
 
 
-def test_an_apps_view_selects_its_granted_columns_in_the_tables_order(registry):
-    sql = registry.view_sql("lab.sub_notebook_test", "epic_realtime", "main.clinical.epic_realtime", COLUMNS,
-                            ["patient_point_of_care", "msg_type", "patient_id"])  # fmt: skip
-    assert sql == ("CREATE OR REPLACE VIEW lab.sub_notebook_test.epic_realtime AS SELECT `patient_id`, `Msg_Type`, "
-                   "`patient_point_of_care` FROM main.clinical.epic_realtime")  # fmt: skip
+def _config(registry, **overrides):
+    values = {
+        "target": "lab", "project": "p", "endpoint": "projects/p/branches/production/endpoints/primary",
+        "database": "databricks_postgres", "api_app": "hl7-subscriptions-lab", "warehouse": "Starter", "catalog": "lab",
+        "schema": None, "hub_schema": "hl7_subscriptions", "hub_credential": "lab_hub_eh", "registry_catalog": "",
+        "tables": {"epic_realtime": "main.clinical.epic_realtime", "adt_events": "main.clinical.adt_events"},
+        "subscriber_group": "hl7-subscribers",
+    }  # fmt: skip
+    return registry.Config(**{**values, **overrides})
 
 
-def test_every_column_is_granted_with_a_star(registry):
-    sql = registry.view_sql("v", "s", "t", COLUMNS, ["*"])
-    assert sql == "CREATE OR REPLACE VIEW v.s AS SELECT `patient_id`, `Msg_Type`, `patient_point_of_care`, " \
-                  "`raw ``odd`` name` FROM t"  # fmt: skip
+def test_the_admin_grants_give_the_group_select_and_the_hub_its_access(registry):
+    lines = registry.admin_grants(_config(registry), "wh1", "owner@example.com")
+    sql = [x for x in lines if not x.startswith(("--", "databricks "))]
+    assert sql == [
+        "GRANT USE CATALOG ON CATALOG main TO `hl7-subscribers`;",
+        "GRANT USE SCHEMA ON SCHEMA main.clinical TO `hl7-subscribers`;",
+        "GRANT SELECT ON TABLE main.clinical.adt_events TO `hl7-subscribers`;",
+        "GRANT SELECT ON TABLE main.clinical.epic_realtime TO `hl7-subscribers`;",
+        "GRANT SELECT ON TABLE main.clinical.adt_events TO `owner@example.com`;",
+        "GRANT SELECT ON TABLE main.clinical.epic_realtime TO `owner@example.com`;",
+    ], "the group reads the configured tables; the hub's identity too"
+    cli = [x for x in lines if x.startswith("databricks ")]
+    assert cli[0] == (
+        'databricks permissions update warehouses wh1 --json \'{"access_control_list": [{"group_name": '
+        '"hl7-subscribers", "permission_level": "CAN_USE"}]}\''
+    ), "CAN USE on the warehouse"
+    assert cli[-1] == (
+        'databricks grants update credential lab_hub_eh --json \'{"changes": [{"principal": '
+        '"owner@example.com", "add": ["ACCESS"]}]}\''
+    ), "the hub's ACCESS on the Sender credential"
+    assert any("databricks-sql-access" in x or "Databricks SQL access" in x for x in lines), "the entitlement"
+    assert not any("sub_" in x or "app_" in x for x in lines), "nothing per app"
+    assert all(len(x) < 400 for x in lines)
 
 
-def test_a_view_with_no_granted_column_is_refused(registry):
-    with pytest.raises(registry.ConfigError, match="none of"):
-        registry.view_sql("v", "s", "t", COLUMNS, ["nope"])
+def test_the_admin_grants_span_every_catalog_and_schema_once(registry):
+    tables = {"a": "c1.s1.a", "b": "c1.s2.b", "c": "c2.s1.c"}
+    lines = registry.admin_grants(_config(registry, tables=tables, subscriber_group="g"), "wh", "me")
+    assert [x for x in lines if "USE CATALOG" in x] == ["GRANT USE CATALOG ON CATALOG c1 TO `g`;",
+                                                       "GRANT USE CATALOG ON CATALOG c2 TO `g`;"]  # fmt: skip
+    assert [x for x in lines if "USE SCHEMA" in x] == ["GRANT USE SCHEMA ON SCHEMA c1.s1 TO `g`;",
+                                                      "GRANT USE SCHEMA ON SCHEMA c1.s2 TO `g`;",
+                                                      "GRANT USE SCHEMA ON SCHEMA c2.s1 TO `g`;"]  # fmt: skip
 
 
-def test_a_grant_is_stored_lowercase_and_a_star_is_every_column_of_its_sources(registry):
-    columns = {"a": ["Patient_ID", "x"], "b": ["patient_id", "y"]}
-    assert registry.granted(["patient_id", "Y"], ["a", "b"], columns) == ["patient_id", "y"]
-    assert registry.granted(["*"], ["a", "b"], columns) == ["patient_id", "x", "y"]
-    assert registry.granted(["*"], ["b"], columns) == ["patient_id", "y"]
+def test_the_example_settings_carry_the_destination_and_the_e2es_refusals(registry, tmp_path):
+    examples = {"app-a": {"principal": SP, "topic": "cat.subscribers.app-a"},
+                "app-b": {"principal": "sp-b", "topic": "cat.subscribers.app-b"}}  # fmt: skip
+    config = _config(registry, target=None, catalog="cat", schema="hl7_realtime", hub_credential="cat_eventhubs",
+                     api_app="hl7-subscriptions-dev", workspace_id="1234", examples=examples,
+                     tables=registry.silver_tables("cat", "hl7_realtime"))  # fmt: skip
+    (tmp_path / "examples/subscribers/java").mkdir(parents=True)
+    registry.write_example_settings(config, "lakebase.example", root=tmp_path)
+    text = (tmp_path / "examples/subscribers/apps/app-a.properties").read_text()
+    settings = dict(line.split("=", 1) for line in text.splitlines() if line and not line.startswith("#"))
+    settings = {k.strip(): v.strip() for k, v in settings.items()}
+    assert settings == {
+        "databricks.profile": "app-a", "api.app": "hl7-subscriptions-dev",
+        "destination.topic": "cat.subscribers.app-a", "destination.credential": "sub_app_a_eventhubs",
+        "e2e.forbidden_credential": "cat_eventhubs", "e2e.forbidden_topic": "cat.hl7_realtime.silver_observations",
+        "e2e.taken_topic": "cat.subscribers.app-b", "e2e.forbidden_table": "cat.hl7_realtime.bronze_hl7",
+        "e2e.own_topic": "cat.subscribers.app-a",
+        "e2e.data_api_url": "https://lakebase.example/api/2.0/workspace/1234/rest/databricks_postgres",
+    }  # fmt: skip
+    assert "hl7-subscribers" in text and "ACCESS" in text, "the comment says what the SP needs"
+    assert "sources" not in text and "template" not in text and "views" not in text
+    b = (tmp_path / "examples/subscribers/apps/app-b.properties").read_text()
+    assert "e2e.taken_topic          = cat.subscribers.app-a" in b, "another app's topic"
+    overrides = json.loads((tmp_path / "examples/subscribers/java/.databricks/bundle/dev/variable-overrides.json")
+                           .read_text())  # fmt: skip
+    assert overrides == {
+        "app": "app-a", "app_id": SP, "api_app": "hl7-subscriptions-dev",
+        "destination_topic": "cat.subscribers.app-a", "destination_credential": "sub_app_a_eventhubs",
+        "forbidden_credential": "cat_eventhubs", "forbidden_topic": "cat.hl7_realtime.silver_observations",
+        "taken_topic": "cat.subscribers.app-b", "forbidden_table": "cat.hl7_realtime.bronze_hl7",
+        "data_api_url": "https://lakebase.example/api/2.0/workspace/1234/rest/databricks_postgres",
+    }  # fmt: skip
+    declared = yaml.safe_load((ROOT / "examples/subscribers/java/databricks.yml").read_text())["variables"]
+    assert set(overrides) == set(declared), "every variable the subscriber bundle declares, and nothing else"
 
 
-def test_api_access_goes_to_the_service_principal_or_the_user(registry):
-    sp, user = registry.can_use(SP), registry.can_use("you@example.com")
-    assert (sp.service_principal_name, sp.user_name) == (SP, None)
-    assert (user.user_name, user.service_principal_name) == ("you@example.com", None)
-    assert sp.permission_level.value == user.permission_level.value == "CAN_USE"
+def test_one_example_app_alone_skips_the_taken_topic(registry, tmp_path):
+    config = _config(registry, target=None, catalog="cat", schema="s", workspace_id="1",
+                     examples={"only": {"principal": SP, "topic": "cat.subscribers.only"}})  # fmt: skip
+    (tmp_path / "examples/subscribers/java").mkdir(parents=True)
+    registry.write_example_settings(config, "h", root=tmp_path)
+    assert "e2e.taken_topic" not in (tmp_path / "examples/subscribers/apps/only.properties").read_text()
+    overrides = json.loads((tmp_path / "examples/subscribers/java/.databricks/bundle/dev/variable-overrides.json")
+                           .read_text())  # fmt: skip
+    assert overrides["taken_topic"] == "", "the e2e prints SKIP for it"
 
 
-class _Statements:
-    """statement_execution as grant_credential uses it: each statement succeeds or fails with `error`."""
-
-    def __init__(self, error=None):
-        self.error, self.ran = error, []
-
-    def execute_statement(self, warehouse_id, statement, wait_timeout):
-        from types import SimpleNamespace as NS
-
-        self.ran.append(statement)
-        state = NS(value="FAILED" if self.error else "SUCCEEDED")
-        return NS(statement_id="s1", status=NS(state=state, error=NS(message=self.error) if self.error else None))
-
-
-def test_the_api_gets_access_on_each_apps_credential_so_apps_need_none(registry):
-    from types import SimpleNamespace as NS
-
-    w = NS(statement_execution=_Statements())
-    assert registry.grant_credential(w, "wh", "sub_app_a_eventhubs", "api-sp-id") is None
-    assert w.statement_execution.ran == ["GRANT ACCESS ON SERVICE CREDENTIAL `sub_app_a_eventhubs` TO `api-sp-id`"]
-    w = NS(statement_execution=_Statements("[PERMISSION_DENIED] User does not have MANAGE on Credential\nmore"))
-    assert registry.grant_credential(w, "wh", "c", "p") == "[PERMISSION_DENIED] User does not have MANAGE on Credential"
+def test_nothing_in_the_bootstrap_is_per_app(registry):
+    """The platform configures nothing per app: no onboarding, views, templates, grants, or API access by app."""
+    for gone in ("onboard_apps", "view_sql", "granted", "grant_credential", "can_use", "silver_columns",
+                 "table_columns", "stored_principal", "_views", "_with_grants", "_target_app", "role"):  # fmt: skip
+        assert not hasattr(registry, gone), gone
+    text = (ROOT / "infra/registry.py").read_text()
+    for word in ("allowed_sources", "allowed_fields", "templates", "update_permissions", "CREATE OR REPLACE VIEW",
+                 "AppAccessControlRequest"):  # fmt: skip
+        assert word not in text, word

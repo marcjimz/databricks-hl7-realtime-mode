@@ -1,18 +1,22 @@
 # One environment of the subscription layer (databricks.yml here). Copy this file to targets/<env>.yml and rename the
 # target to match the file (`test` here). targets/ is gitignored, so your values never enter git. The bundle and the
 # registry setup (setup.py, or infra/registry.py --target <env>) read the same file, so they always agree.
+#
+# Self-service: nothing is listed per app. An app's identity (a service principal, or you from a notebook) joins the
+# subscribers group, declares its own destination on its first call, and reads what its own grants allow.
 targets:
   test:
     workspace:
       host: https://adb-<workspace-id>.<n>.azuredatabricks.net
     variables:
-      # Unity Catalog: where the apps' view schemas (<catalog>.sub_<app>) and the hub pipelines' schema go. You need
-      # USE CATALOG and CREATE SCHEMA there; setup creates both schemas.
+      # Unity Catalog: where the hub pipelines' schema goes. You need USE CATALOG and CREATE SCHEMA there; setup creates
+      # the schema.
       catalog: <catalog>
       hub_schema: hl7_subscriptions
 
       # Your Delta streaming tables apps may subscribe to, comma-separated. Each is a source named after its table
-      # (epic_realtime here), and apps' rules read FROM it.
+      # (epic_realtime here), and apps' rules read FROM it. The group below needs SELECT on each (setup prints the
+      # GRANTs); the API compiles every rule as its caller, against these tables.
       subscription_tables: <catalog>.<schema>.epic_realtime
       # How the hub identifies a table's rows, as SQL over its columns: a row's partition, its stable offset, unique
       # within the partition (notification IDs are built from it: xxhash64 of a unique column, so a replayed row gets
@@ -24,32 +28,23 @@ targets:
       subscription_table_max_files: "100"
 
       # Event Hubs: the namespace holding the apps' topics, and the hub's UC service credential (Event Hubs Data
-      # Sender on those topics).
+      # Sender on those topics; the deployer, who runs the hub, needs ACCESS on it).
       eh_namespace: <namespace>
       eh_service_credential: <UC service credential>
 
       # The Lakebase registry (setup creates the project) and the Subscription API, a Databricks App.
       registry_project: hl7-subscriptions
-      registry_catalog: ""          # a name registers the registry in Unity Catalog, for monitoring; empty skips it
       subscription_api_app: hl7-subscriptions-test
-      warehouse: <SQL warehouse name>   # the API compiles rules on it; setup creates the views with it
+      warehouse: <SQL warehouse name>   # serverless; the API compiles rules on it, as each caller (CAN USE for the group)
       app_min_instances: 1              # 1 is enough for a test; 2 for availability
       app_max_instances: 1
 
-      # Data templates: named, narrower grants an app may be given (by name, in its templates).
-      subscriber_templates: {}
-      #   lab-values: {sources: [epic_realtime], fields: [patient_id, msg_type]}
-
-      # The apps. principal: a service principal's application ID, or a user's email (to try it from a notebook).
-      # topic: its own Event Hub. eventhubs_credential: a UC service credential with Event Hubs Data Receiver on that
-      # topic (setup grants the App ACCESS on it; the principal needs none). fields: the columns it may read and
-      # filter on (["*"]: every column).
-      subscriber_apps:
-        notebook-test:
-          principal: you@example.com
-          topic: <the Event Hub created for it>
-          eventhubs_credential: <UC service credential with Receiver on that topic>
-          sources: [epic_realtime]
-          fields: [patient_id, msg_type, patient_point_of_care]
-          templates: []
-          subscription_hub: edp_shared
+      # Who may subscribe: the members of this group. It holds SELECT on subscription_tables, CAN USE on the warehouse,
+      # and the databricks-sql-access entitlement (setup prints the GRANTs and commands); the API's guide names it.
+      # Entitling an app = adding its service principal to the group + ACCESS on its own service credential.
+      subscriber_group: hl7-subscribers
+      # Who may open the App (its Swagger page is the guide) and ask GET /api/v1/connection what they're missing: every
+      # workspace user by default. Safe: rules compile as the caller, so looking grants nothing.
+      app_viewers: users
+      # Enabled rules per app (its quota, under the hub's cap of 2,000 per hub).
+      app_rule_quota: "200"

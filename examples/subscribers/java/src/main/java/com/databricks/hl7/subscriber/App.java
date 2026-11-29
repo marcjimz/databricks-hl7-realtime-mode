@@ -7,6 +7,7 @@ import com.databricks.hl7.subscriber.api.model.Accepted;
 import com.databricks.hl7.subscriber.api.model.Cancelled;
 import com.databricks.hl7.subscriber.api.model.Connection;
 import com.databricks.hl7.subscriber.api.model.DeclareResult;
+import com.databricks.hl7.subscriber.api.model.Destination;
 import com.databricks.hl7.subscriber.api.model.Refusal;
 import com.databricks.hl7.subscriber.api.model.Status;
 import com.databricks.hl7.subscriber.api.model.Status.StateEnum;
@@ -32,24 +33,29 @@ import org.apache.kafka.clients.consumer.KafkaConsumer;
 
 /**
  * An example subscriber app. Signs in as its own Databricks service principal, declares {@link MySubscriptions} to the
- * Subscription API (through the client generated from its contract, docs/api/openapi.json), waits until the hub runs exactly those revisions, then prints the notifications that arrive on its own Event Hub.
- * The API does the rest: Databricks compiles each rule, the registry keeps it, the hub runs it.
+ * Subscription API (through the client generated from its contract, docs/api/openapi.json), waits until the hub runs
+ * exactly those revisions, then prints the notifications that arrive on its own Event Hub. The API does the rest:
+ * Databricks compiles each rule as this app, the registry keeps it, the hub runs it.
  *
- * <p>Nothing is silent. Exit 2: a rule was refused (Databricks' error, or a shape the hub won't run). 3: the hub can't run
- * one. 4: the hub didn't confirm in time or isn't processing. 5: not signed in as the identity the settings name (a
- * service principal unless identity=user). 6: this identity isn't an onboarded subscriber app.
+ * <p>Nothing is silent. Exit 2: a rule was refused (Databricks' error, or a shape the hub won't run), or the destination
+ * was (DESTINATION_REQUIRED, DESTINATION_TAKEN, DESTINATION_IMMUTABLE). 3: the hub can't run one. 4: the hub didn't
+ * confirm in time or isn't processing. 5: not signed in as the identity the settings name (a service principal unless
+ * identity=user). 6: this identity isn't set up as a subscriber: it can't see the Subscription API's App (CAN USE), the
+ * platform hasn't configured the API (NOT_CONFIGURED), or it holds no ACCESS on its own service credential.
  *
  * <pre>
  *   java -jar hl7-subscriber.jar [file.properties] [key=value ...] [--duration=300|PT5M] [--e2e]
  * </pre>
  *
- * Settings: only databricks.profile (the service principal) and api.app (the Subscription API's Databricks App name;
- * its URL is looked up, so a rebuilt workspace needs no change; api.url overrides it). Its topic and Kafka bootstrap
- * servers come from the API (getConnection), and so does its Kafka token (getTopicToken): it needs CAN USE on the API's
- * App and no permission on any Unity Catalog credential. The settings are read from the file (default subscriber.properties,
- * else the one file in apps/, which `make registry` writes to examples/subscribers/apps; looked up in the current directory,
- * then the app's home and its parent)
- * plus key=value arguments. --e2e runs the end-to-end checks instead.
+ * Settings: databricks.profile (the service principal), api.app (the Subscription API's Databricks App name; its URL is
+ * looked up, so a rebuilt workspace needs no change; api.url overrides it), and the app's destination,
+ * destination.topic (its own Event Hub) and destination.credential (the Unity Catalog service credential it reads it
+ * with), needed on its first declare and kept by the API from then on (an app already registered may leave them out).
+ * Self-service: nothing is configured per app by the platform; what the app may read is its own Unity Catalog grants
+ * (membership of the subscribers group). The Kafka bootstrap servers and token scope come from the API
+ * (getConnection). The settings are read from the file (default subscriber.properties, else the one file in apps/,
+ * which `make registry` writes to examples/subscribers/apps on dev; looked up in the current directory, then the app's
+ * home and its parent) plus key=value arguments. --e2e runs the end-to-end checks instead.
  *
  * <p>A person runs it as themselves only explicitly, with identity=user (their own CLI profile, or none for the ambient
  * identity). Notebooks are the Python example's (notebook.py): a notebook's token needs exchanging for one the API's App
@@ -60,6 +66,8 @@ public final class App {
     static final int POLL_SECONDS = 25;
     /** The identity setting; the first is the default. */
     static final List<String> IDENTITIES = List.of("service_principal", "user");
+    /** The destination settings: both, or neither (the API keeps the destination once declared). */
+    static final List<String> DESTINATION_SETTINGS = List.of("destination.topic", "destination.credential");
     private static final Duration HEALTH_CHECK_EVERY = Duration.ofSeconds(30);
 
     public static void main(String[] args) throws Exception {
@@ -67,30 +75,23 @@ public final class App {
         Properties cfg = settings(argv);
         WorkspaceClient workspace = signIn(cfg);
         SubscriptionsApi api = Api.connect(apiUrl(workspace, cfg), () -> bearer(workspace));
-
-        // 0. Where this app's notifications arrive and how to read them: the API knows, so the app configures neither.
-        Connection connection;
-        try {
-            connection = api.getConnection();
-        } catch (ApiException e) {
-            exit(e.getCode() == 403 || e.getCode() == 503 ? 6 : 3, Api.problem(e).getCode() + ": "
-                    + Api.problem(e).getMessage() + (e.getCode() == 403 ? " (make registry onboards apps)" : ""));
-            return;
-        }
-        if (argv.contains("--e2e")) System.exit(E2E.run(workspace, api, connection, cfg));
+        if (argv.contains("--e2e")) System.exit(E2E.run(workspace, api, cfg));
         Duration runFor = duration(argv);
 
-        // 1. Declare what the code says. Databricks compiles each rule in this call: ACCEPTED, or refused with its error.
+        // 1. Declare what the code says, with this app's destination (its topic and credential) the first time.
+        //    Databricks compiles each rule as this app in this call: ACCEPTED, or refused with its error.
         DeclareResult declared;
         try {
-            declared = api.declare(Api.declared(MySubscriptions.all()));
+            declared = api.declare(Api.declared(MySubscriptions.all(), destination(cfg)));
         } catch (ApiException e) {
-            if (e.getCode() == 403) exit(6, Api.problem(e).getMessage() + " (make registry onboards apps)");
             if (e.getCode() != 422) exit(3, "the Subscription API answered " + e.getCode() + ": " + Api.problem(e).getMessage());
             List<Refusal> refused = Api.refusals(e);
             for (Refusal r : refused) {
                 System.out.printf("refused     %-22s %s: %s%n", r.getName() == null ? "" : r.getName(), r.getCode(),
                         firstLine(r.getMessage()));
+            }
+            if (refused.stream().anyMatch(r -> "DESTINATION_REQUIRED".equals(r.getCode()))) {
+                exit(2, "this app has no destination yet: set " + String.join(" and ", DESTINATION_SETTINGS));
             }
             exit(2, refused.size() + " subscription(s) refused; fix MySubscriptions.java");
             return;
@@ -133,8 +134,12 @@ public final class App {
                     + " (are the subscription hub pipelines running? make demo dev)");
         }
 
-        // 3. Consume this app's topic with the token the API issues for it (no Azure secret, no permission on a credential).
-        topicTokens(api);
+        // 3. How to read this app's topic: the API knows (its registered destination, the Kafka bootstrap servers, the
+        //    token scope), so the app configures nothing else.
+        Connection connection = connect(api);
+
+        // 4. Consume the topic with a token Unity Catalog mints from this app's own credential (no Azure secret here).
+        topicTokens(workspace, connection);
         String group = cfg.getProperty("consumer.group", cfg.getProperty("databricks.profile", "subscriber"));
         try (var consumer = new KafkaConsumer<String, String>(EventHubs.consumer(connection.getBootstrapServers(), group))) {
             consumer.subscribe(List.of(connection.getTopic()));
@@ -146,15 +151,49 @@ public final class App {
     }
 
     /**
-     * The API's tokens for this app's topic, with the first in hand before any Kafka client exists: a refusal is this
-     * ERROR line (TOKEN_UNAVAILABLE names the GRANT the platform hasn't made), not a Kafka login failure that hides it.
+     * The app's destination from its settings, or null to rely on the one the API has on file. One without the other is
+     * a mistake, not a choice.
      */
-    static EventHubs.Tokens topicTokens(SubscriptionsApi api) {
-        var tokens = EventHubs.useApi(api);
+    public static Destination destination(Properties cfg) {
+        String topic = cfg.getProperty(DESTINATION_SETTINGS.get(0), "").trim();
+        String credential = cfg.getProperty(DESTINATION_SETTINGS.get(1), "").trim();
+        if (topic.isEmpty() != credential.isEmpty()) {
+            throw new IllegalArgumentException("set both " + String.join(" and ", DESTINATION_SETTINGS)
+                    + " (or neither, once the API has them)");
+        }
+        return topic.isEmpty() ? null : new Destination().topic(topic).credential(credential);
+    }
+
+    /**
+     * GET /api/v1/connection: this app's registered destination and how to read it. 503 NOT_CONFIGURED is the
+     * platform's (exit 6); anything else that isn't 200 is exit 3.
+     */
+    static Connection connect(SubscriptionsApi api) {
+        try {
+            return api.getConnection();
+        } catch (ApiException e) {
+            Refusal problem = Api.problem(e);
+            exit(e.getCode() == 503 && "NOT_CONFIGURED".equals(problem.getCode()) ? 6 : 3,
+                    problem.getCode() + ": " + problem.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Tokens for this app's topic from its own credential, with the first in hand before any Kafka client exists: a
+     * refusal is this ERROR line (no ACCESS on the credential), not a Kafka login failure that hides it.
+     */
+    static EventHubs.Tokens topicTokens(WorkspaceClient workspace, Connection connection) {
+        String credential = connection.getCredential();
+        if (credential == null || credential.isBlank()) {
+            exit(6, "the API has no destination for this app yet: declare with " + String.join(" and ", DESTINATION_SETTINGS));
+        }
+        var tokens = EventHubs.useCredential(workspace, credential, connection.getTokenScope());
         try {
             tokens.get();
-        } catch (EventHubs.Refused e) {
-            exit(e.status() == 403 || e.status() == 503 ? 6 : 3, e.getMessage());
+        } catch (DatabricksError e) {
+            exit(6, "Unity Catalog won't issue a token from " + credential + ": " + firstLine(e.getMessage())
+                    + " (this identity needs ACCESS on its own service credential)");
         }
         return tokens;
     }
@@ -177,7 +216,7 @@ public final class App {
     }
 
     public static String firstLine(String s) {
-        return s.strip().lines().findFirst().orElse("");
+        return s == null ? "" : s.strip().lines().findFirst().orElse("");
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -297,7 +336,7 @@ public final class App {
             url = workspace.apps().get(name).getUrl();
         } catch (DatabricksError e) {
             exit(6, "can't find the Subscription API app " + name + ": " + firstLine(e.getMessage())
-                    + " (make registry grants CAN_USE)");
+                    + " (it needs CAN USE on the App)");
         }
         if (url == null || url.isBlank()) exit(4, "the Subscription API app " + name + " has no URL yet (not deployed?)");
         return url;

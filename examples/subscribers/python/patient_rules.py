@@ -8,12 +8,11 @@ discharge or transfer. Adding or removing a patient is an edit of the patient ru
 the hub indexes on patient_id: it doesn't touch any other rule, of this app or another.
 
 Live only: a patient's records from before their rules went live (between the registration notification and the edit's
-ACTIVE) aren't delivered. Read them from the app's own views if the workflow needs them.
+ACTIVE) aren't delivered. Read them from the source tables (the app's own grants) if the workflow needs them.
 """
 
 from dataclasses import dataclass, field
 
-TEMPLATE = "ed-respiratory-monitoring"  # the data template the platform grants this workflow (subscriber_templates)
 ED_POINTS_OF_CARE = [f"ED{i:02d}" for i in range(1, 9)]
 LABS = ["2823-3", "2345-7", "718-7", "2160-0", "1920-8", "1751-7"]  # LOINC (alt_observation_cd)
 VITALS = ["572 PULSE", "573 RESP", "569 SPO2", "574 TEMP"]  # flowsheet rows (observation_cd)
