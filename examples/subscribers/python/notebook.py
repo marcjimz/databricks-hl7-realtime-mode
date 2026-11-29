@@ -39,6 +39,7 @@ dbutils.widgets.text("api_app", "hl7-subscriptions-dev", "Subscription API app")
 dbutils.widgets.text("consumer_group", spark.sql("SELECT current_user()").first()[0].split("@")[0] + "-notebook",
                      "Consumer group")  # fmt: skip
 dbutils.widgets.text("seconds", "300", "Listen for (seconds)")
+dbutils.widgets.text("source", "epic_realtime", "Source table (its name, as rules say FROM <source>)")
 
 # COMMAND ----------
 
@@ -66,10 +67,11 @@ import subscriber  # generates the API client on first use
 
 # COMMAND ----------
 
+SOURCE = dbutils.widgets.get("source")
 RULES = {
     # Edit, then run the next cell again.
-    "adt-registrations": """
-        SELECT patient_id, msg_type, patient_point_of_care FROM epic_realtime
+    "adt-registrations": f"""
+        SELECT patient_id, msg_type, patient_point_of_care FROM {SOURCE}
         WHERE msg_type LIKE 'ADT^A04%'""",
 }
 
