@@ -21,8 +21,9 @@ caller can subscribe to exactly what it can `SELECT`. There is no onboarding ste
 ![The model: table, hub, the subscribers' Event Hubs namespace, apps, and who is granted what](../docs/diagrams/subscriptions-model.png)
 
 The diagram (`docs/diagrams/subscriptions-model.drawio`, editable) is the whole model: ingest keeps its own Event Hubs
-namespace; the subscribers' namespace holds one relay topic per source table (or an app's own topic); the platform
-holds two UC service credentials (the hub sends, the group reads); an app brings one service principal in the group.
+namespace; the subscribers' namespace holds one topic per app, bound to the app's identity when it registers; the hub
+writes with one platform credential, each app reads its topic with its own; an app brings one service principal in the
+group.
 
 ## Prerequisites
 
