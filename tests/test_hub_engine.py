@@ -232,7 +232,7 @@ def test_a_second_engine_on_the_same_hub_and_lane_is_refused(pg, hubs, batch):
 
 def test_one_apps_broken_destination_parks_only_its_notifications_and_a_restart_delivers_them(pg, hubs, batch,
                                                                                             monkeypatch):  # fmt: skip
-    monkeypatch.setattr(delivery, "PARK_COLD_S", 0.2)
+    monkeypatch.setattr(delivery, "PARK_S", 0.2)
     monkeypatch.setattr(delivery, "PROBE_S", 0.05)
     monkeypatch.setattr(delivery, "SETTLE_S", 0.1)
     monkeypatch.setattr(delivery, "SEND_WAIT_S", 0.5)

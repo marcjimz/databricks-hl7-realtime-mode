@@ -1,38 +1,37 @@
 """Publishing a hub batch's notifications to each app's own topic, and what happens when an app's destination fails.
 
 Two modes, per hub pipeline (hl7.subscriptions.on_failure):
-- park (the default): each app has a circuit. A CLOSED app's notifications are produced and waited on, for at most its
-  own park_after (below); an app with any failure or unacked message opens, and its undelivered notifications are
-  parked in the Store, in order, before the batch returns. An OPEN or DRAINING app's notifications go straight to the
-  Store. A drainer per app probes every PROBE_S, then replays what's parked in order and closes the circuit when
-  nothing is left. One app's broken destination never holds up another app's notifications.
+- park (the default): each app has a circuit. A CLOSED app's notifications are produced and waited on, for at most
+  PARK_S; an app with any failure or unacked message by then opens, and its undelivered notifications are parked in the
+  Store, in order, before the batch returns. An OPEN or DRAINING app's notifications go straight to the Store. A
+  drainer per app probes every PROBE_S, then replays what's parked in order and closes the circuit when nothing is
+  left. One app's broken destination never holds up another app's notifications.
 - block: retry until every notification is acked, however long the destination is down. The batch doesn't return, so
   its offsets aren't committed: the pipeline's checkpoint holds what's undelivered. It never raises (store errors
   included): SDP restarts a failed flow at most twice before it fails the update.
 
-How long a batch waits for an app's acks follows that app: 3x the p99 of its last ACK_SAMPLES ack times, within
-PARK_MIN_S..PARK_MAX_S, and PARK_COLD_S before it has any (a new app's first acks include its token, metadata and
-connection: with a fixed 2 s, the 50-app benchmark parked every new app once). A slow but healthy destination isn't
-parked for being slow.
+A batch waits PARK_S for any app and no longer: that is the most one stuck destination can add to every other app's
+delivery. What hasn't acked by then is parked while still in flight; a late ack removes the parked copy (the drainer
+flushes them before each replay: a delivery callback runs inside any poll, so it never does I/O), and one that arrives
+while the batch is still parking is delivered, not parked. The engine warms each app's producer when its first rule is
+placed, so a cold start (token, metadata, connection: over 2 s in the 50-app benchmark) isn't paid inside a batch.
 
 Each app has its own producer (producer_for), so a destination that fails at the connection level (a deleted hub) can't
 stall another app's acks. Delivery reports are waited on per batch (poll), never with flush(), which would also wait
-for another app's stuck messages. A message parked while still in flight and delivered after all removes its parked
-copy (late acks, flushed by the drainer: a delivery callback runs inside any poll, so it never does I/O).
+for another app's stuck messages. The app lock serializes a batch parking an app's notifications, its drainer removing
+late-acked copies and closing the circuit, so no report can fall between a flush and a replay.
 
 The Store is the hub's (hl7rt.registry, over Lakebase); this module runs no SQL.
 """
 
 import collections
-import math
 import threading
 import time
 from typing import Protocol
 
 from hl7rt import eventhubs
 
-PARK_MIN_S, PARK_MAX_S, PARK_COLD_S = 2.0, 10.0, 10.0  # how long a CLOSED app's batch may wait for its acks
-PARK_FACTOR, ACK_SAMPLES = 3.0, 200
+PARK_S = 2.0  # how long a batch waits for any app's acks before parking what hasn't arrived
 PROBE_S = 5.0  # an OPEN app's drainer tries one parked notification this often
 DRAIN_CHUNK, DRAIN_MIN_S = 500, 0.5  # ~1,000 notifications/s into a recovering destination
 BACKOFF_MAX_S = 5.0  # block mode's retry backoff
@@ -54,15 +53,6 @@ def producer_config(namespace: str, credential) -> dict:
         "message.timeout.ms": 10000,
         "queue.buffering.max.messages": 1_000_000,
     }
-
-
-def park_after_s(ack_times) -> float:
-    """How long a batch waits for one app's acks, from its recent ack times (seconds)."""
-    if not ack_times:
-        return PARK_COLD_S
-    s = sorted(ack_times)
-    p99 = s[max(0, math.ceil(0.99 * len(s)) - 1)]
-    return min(PARK_MAX_S, max(PARK_MIN_S, PARK_FACTOR * p99))
 
 
 class Msg:
@@ -109,23 +99,21 @@ _CLAIMS_LOCK = threading.Lock()
 
 
 class _Acks:
-    """One send's delivery reports. Once the sender stops waiting (close), a report that still arrives goes to the
-    handler set with then(): a message parked while in flight that was delivered after all."""
+    """One send's delivery reports. Once the sender stops waiting (close), a report that still arrives is recorded too
+    (ok) and goes to the handler set with then(): a message parked while in flight that was delivered after all."""
 
-    def __init__(self, apps: list[str], on_ack=None):
+    def __init__(self, apps: list[str]):
         n = len(apps)
-        self.apps, self.ok, self.err, self.sent = apps, [False] * n, [None] * n, [0.0] * n
+        self.apps, self.ok, self.err = apps, [False] * n, [None] * n
         self.left = collections.Counter(apps)  # app -> messages not reported yet
-        self.lock, self.closed, self.late, self.on_late, self.on_ack = threading.Lock(), False, [], None, on_ack
+        self.lock, self.closed, self.late, self.on_late = threading.Lock(), False, [], None
 
     def cb(self, i):
         def done(err, _msg):
-            if err is None and self.on_ack is not None:  # in time or late: how long this destination takes
-                self.on_ack(self.apps[i], time.monotonic() - self.sent[i])
             with self.lock:
+                self.ok[i], self.err[i] = err is None, (str(err) if err else None)
+                self.left[self.apps[i]] -= 1
                 if not self.closed:
-                    self.ok[i], self.err[i] = err is None, (str(err) if err else None)
-                    self.left[self.apps[i]] -= 1
                     return
                 if self.on_late is None:
                     self.late.append((i, err is None))
@@ -138,6 +126,11 @@ class _Acks:
     def waiting(self) -> list[str]:
         with self.lock:
             return [a for a, n in self.left.items() if n > 0]
+
+    def delivered(self) -> list[bool]:
+        """Each message's report so far, late ones included."""
+        with self.lock:
+            return list(self.ok)
 
     def close(self) -> "_Acks":
         with self.lock:
@@ -167,8 +160,7 @@ class Delivery:
         self.errors = 0  # circuit changes the Store failed to record (the circuit in memory is the one that counts)
         self._drainers: dict[str, threading.Thread] = {}
         self._late: dict[str, list[tuple[str, object]]] = {}  # app -> parked copies delivered late: ("nid"|"seq", id)
-        self._acked: dict[str, collections.deque] = {}  # app -> its recent ack times (s)
-        self._meta, self._timing = threading.Lock(), threading.Lock()
+        self._meta = threading.Lock()
 
     def _st(self) -> Store:
         """Drainer threads share one Store (one connection); batch threads use their own."""
@@ -186,20 +178,11 @@ class Delivery:
             except Exception:  # noqa: BLE001 - a record of the change, not the circuit: never fail a batch for it
                 self.errors += 1
 
-    def _acked_in(self, app, seconds):
-        with self._timing:
-            self._acked.setdefault(app, collections.deque(maxlen=ACK_SAMPLES)).append(seconds)
-
-    def park_after(self, app: str) -> float:
-        """How long the next batch waits for this app's acks before parking them."""
-        with self._timing:
-            return park_after_s(list(self._acked.get(app, ())))
-
-    def _send(self, msgs: list[Msg], wait) -> _Acks:
-        """Produce msgs and wait for their reports: app -> seconds (or the same for every app), from now. A producer
-        that can't be built or a produce that's refused (a deleted topic: _UNKNOWN_TOPIC) is a failed report."""
-        started = time.monotonic()
-        acks, producers = _Acks([m.app for m in msgs], self._acked_in), {}
+    def _send(self, msgs: list[Msg], wait: float) -> _Acks:
+        """Produce msgs and wait up to `wait` seconds, from now, for their reports. A producer that can't be built or a
+        produce that's refused (a deleted topic: _UNKNOWN_TOPIC) is a failed report."""
+        deadline = time.monotonic() + wait
+        acks, producers = _Acks([m.app for m in msgs]), {}
         for i, m in enumerate(msgs):
             if m.app not in producers:
                 try:
@@ -210,7 +193,6 @@ class Delivery:
             if isinstance(p, Exception):
                 acks.cb(i)(p, None)
                 continue
-            acks.sent[i] = time.monotonic()
             while True:
                 try:
                     p.produce(m.topic, key=m.key, value=m.value, headers=m.headers, on_delivery=acks.cb(i))
@@ -220,11 +202,9 @@ class Delivery:
                 except Exception as e:  # noqa: BLE001 - refused at produce: not sent
                     acks.cb(i)(e, None)
                     break
-        deadline = {a: started + (wait[a] if isinstance(wait, dict) else wait) for a in producers}
-        while True:
-            now = time.monotonic()
-            # each app's producer until that app has reported or its wait is over (one producer may serve several)
-            polling = {id(producers[a]): producers[a] for a in acks.waiting() if now < deadline[a]}
+        while time.monotonic() < deadline:
+            # the producers of the apps that haven't reported yet (one producer may serve several apps)
+            polling = {id(producers[a]): producers[a] for a in acks.waiting()}
             if not polling:
                 break
             for p in polling.values():
@@ -270,28 +250,30 @@ class Delivery:
     def _park(self, msgs):
         apps = sorted({m.app for m in msgs})
         live = [m for m in msgs if self.state.get(m.app, "CLOSED") == "CLOSED"]
-        sent = {id(m) for m in live}
-        acks = self._send(live, {a: self.park_after(a) for a in {m.app for m in live}}) if live else _Acks([])
-        undelivered = {m.nid for m, ok in zip(live, acks.ok, strict=True) if not ok}
-        failing = {m.app for m in live if m.nid in undelivered}
-        stats = {"delivered": len(live) - len(undelivered), "parked": 0}
+        index = {id(m): i for i, m in enumerate(live)}
+        acks = self._send(live, PARK_S) if live else _Acks([])
+        failing = {m.app for m, ok in zip(live, acks.ok, strict=True) if not ok}
+        if failing:  # still in flight when parked: a late success removes its parked copy (the drainer does). Set
+            # before anything is parked, so no report can fall between the drainer's flush and its replay.
+            acks.then(lambda reports: self._note_late([(live[i].app, "nid", live[i].nid) for i, ok in reports if ok]))
+        parked = 0
         for app in apps:
-            with self._lock(app):  # a drainer closing the circuit checks pending under the same lock
-                if app in failing:
-                    self._set(app, "OPEN")
-                # Whatever this batch didn't deliver is parked, whatever the state is now: the drainer may have
-                # closed the circuit since `live` was taken, and those notifications were never sent.
-                park = [m for m in msgs if m.app == app and (m.nid in undelivered or id(m) not in sent)]
+            with self._lock(app):  # the drainer flushes late acks and closes the circuit under the same lock
+                # Whatever this batch hasn't delivered is parked, whatever the state is now: the drainer may have
+                # closed the circuit since `live` was taken, and those notifications were never sent. One acked since
+                # the wait ended is delivered (its late report found nothing parked to remove).
+                ok = acks.delivered()
+                park = [m for m in msgs if m.app == app and (id(m) not in index or not ok[index[id(m)]])]
                 if not park:
                     continue
+                if app in failing and self.state.get(app, "CLOSED") == "CLOSED":
+                    self._set(app, "OPEN")
                 self._st().park(park)
-                stats["parked"] += len(park)
+                parked += len(park)
                 if self.state.get(app, "CLOSED") == "CLOSED":
                     self._set(app, "DRAINING")  # the drainer closed meanwhile: reopen, so they go out (in order)
             self._drain(app)
-        if undelivered:  # still in flight when parked: a late success removes its parked copy (the drainer does)
-            acks.then(lambda reports: self._note_late([(live[i].app, "nid", live[i].nid) for i, ok in reports if ok]))
-        return stats
+        return {"delivered": len(msgs) - parked, "parked": parked}
 
     def _note_late(self, items):
         """Called from delivery callbacks, which run inside any poll (a batch's too): record only, no I/O."""
@@ -300,13 +282,16 @@ class Delivery:
                 self._late.setdefault(app, []).append((kind, ident))
 
     def _flush_late(self, app):
-        with self._meta:
-            items = self._late.pop(app, [])
-        nids, seqs = [i for k, i in items if k == "nid"], [i for k, i in items if k == "seq"]
-        if nids:
-            self._st().delete_nids(app, nids)
-        if seqs:
-            self._st().delete_seqs(seqs)
+        """Remove the parked copies of the app's late-acked notifications. Under the app lock: a batch parking this
+        app's notifications finishes first, so a late report for one of them finds its row."""
+        with self._lock(app):
+            with self._meta:
+                items = self._late.pop(app, [])
+            nids, seqs = [i for k, i in items if k == "nid"], [i for k, i in items if k == "seq"]
+            if nids:
+                self._st().delete_nids(app, nids)
+            if seqs:
+                self._st().delete_seqs(seqs)
 
     def _settled(self, app, limit=None):
         """Wait until the app's producer has nothing in flight, so its late reports are in before a replay; then remove
@@ -323,7 +308,7 @@ class Delivery:
         with self._meta:
             t = self._drainers.get(app)
             if t is not None and t.is_alive():
-                return
+                return  # a drainer that is exiting sees the circuit re-opened and goes again (_drainer)
             t = threading.Thread(target=self._drainer, args=(app,), daemon=True, name=f"drain-{app}")
             self._drainers[app] = t
         t.start()
@@ -354,12 +339,18 @@ class Delivery:
         notifications."""
         key = f"drain:{self.lane_key}:{app}"
         try:
-            if not self._claim(key):
-                return
-            try:
-                self._drain_loop(app)
-            finally:
-                self._release(key)
+            while True:
+                if not self._claim(key):
+                    return
+                try:
+                    self._drain_loop(app)
+                finally:
+                    self._release(key)
+                with self._meta:  # a batch re-opened the circuit while this thread was exiting (its _drain saw it
+                    # alive, so it started no other): go again
+                    if self.state.get(app) not in ("OPEN", "DRAINING"):
+                        self._drainers.pop(app, None)
+                        return
         except Exception:  # noqa: BLE001 - the next batch that parks starts another drainer; the circuit stays as it was
             return
 
@@ -372,8 +363,10 @@ class Delivery:
                 head = self._st().head(app, 1)
                 if not head:
                     with self._lock(app):
-                        self._set(app, "CLOSED")
-                    return
+                        if not self._st().head(app, 1):  # nothing parked since: back in line
+                            self._set(app, "CLOSED")
+                            return
+                    continue
                 if self._replay(app, head):
                     self._set(app, "DRAINING")
                 continue

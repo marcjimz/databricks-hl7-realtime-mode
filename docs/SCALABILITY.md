@@ -216,6 +216,45 @@ broker time minus the source record's broker time:
   is upstream of the hubs; one (03:32) hit only `bu_demo` (12.2 s against 3.5 s). Not traced.
 - **Edits:** 105 per app, all ACTIVE; times include the API call (the PUT) and the status poll (every 0.25 s).
 
+### Isolation harness (`examples/benchmarks/isolation.py`; results to be filled in from the dev run)
+
+One broken subscriber must not disturb the others. The harness shows it with measurements, on dev, over the Epic table
+source: 40 healthy virtual apps with 40 rules each (1,600 rules; one in ten an expression rule; the apps share the two
+dev subscriber topics) and four special apps, each the fault of one scenario. Virtual apps are registered as the API's
+first contact would register a real one (`subscription_api.register`, as the owner), and their rules go through the
+registry's `subscribe` as the app's role: the trigger, RLS, quota, and cap apply; the warehouse compile is skipped.
+
+| Scenario | Injection (10 min, between a 10-min pre window and a 10-min recovery) | What must hold |
+|---|---|---|
+| `baseline` | nothing | the reference |
+| `bad-rule` | `iso-bad` registers `WHERE CAST(patient_id AS INT) > 0`: compiles, fails on every record (expression path) | FAILED for that rule alone |
+| `dead-topic` | `iso-broken`'s Event Hub is deleted, then recreated when the injection ends | only its circuit opens; its rows drain in order, once |
+| `slow-consumer` | a consumer reads `iso-slow`'s topic with a 1 s sleep per message | nothing: consumer lag never reaches the hub |
+| `churn` | `iso-churn` edits its rules 30 times a minute (census swaps: new revisions) | the healthy tail holds |
+| `churn+dead-topic` | both | both |
+
+Measures per window, as the owner: healthy delivery p50/p99/max from `read_kafka` on the healthy topics (the broker
+timestamp minus the payload's `source_ts`), deduplicated by `notificationId` with the duplicates counted; the hub's
+phases from `hub_progress`; circuit changes (`app_delivery_log`) and parked rows (`pending`) per app; FAILED rules
+(`status`); the largest gap between batches. Two caveats are built in: on a table source `source_ts` is the table's
+`_ingested_at` (the ingesting pipeline's clock), so windows compare with each other, not with the silver path's
+absolute numbers; and the batch that opens a circuit waits `PARK_S` (2 s), so the `steady` figures leave out the 3 s
+after each opening (every notification is reported too).
+
+Pass criteria (`verdict`, the injection window against the pre window):
+
+| # | Criterion | Bar |
+|---|---|---|
+| I1 | healthy delivery p99 (steady) | ≤ pre p99 × 1.2 + 1 s |
+| I2 | healthy duplicates (injection + recovery) | 0 |
+| I3 | circuits opened | only the scenario's broken app (`dead-topic`: `iso-broken`); none otherwise |
+| I4 | apps with parked rows at the end of the injection; rows left after the recovery | only the broken app; none |
+| I5 | apps with FAILED rules | only `iso-bad` in `bad-rule`; none otherwise |
+| I6 | largest gap between batches | ≤ 30 s |
+| I7 | the broken app's rows after its topic is back | 0 duplicates, 0 order violations (`source_ts` never goes back within a partition), nothing left parked |
+
+Results: pending the dev run (one `results/<scenario>.json` and markdown table per scenario).
+
 ## Test plan
 
 Each test runs against a dedicated environment built by `make up` with a `perf` prefix, never the demo. It reports
