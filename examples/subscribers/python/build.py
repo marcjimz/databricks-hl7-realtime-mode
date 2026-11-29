@@ -7,12 +7,24 @@ client is missing or the contract is newer, the way Maven's openapi-generator do
 import importlib.util
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CONTRACT = HERE.parents[2] / "docs/api/openapi.json"
-OUT = HERE / "generated"
 PACKAGE = "hl7_subscriptions_client"
+
+
+def out_dir(here: Path) -> Path:
+    """Where the client is generated: beside this file, except on the workspace filesystem (/Workspace: a notebook or a
+    Git folder), where the generator's rmtree + mkdir of its models directory raises FileExistsError (deletes aren't
+    immediately visible there; dev, 2026-11-29). There it goes to local disk; it's regenerated per session anyway."""
+    if str(here).startswith("/Workspace"):
+        return Path(tempfile.gettempdir()) / "hl7_subscriptions_client_build"
+    return here / "generated"
+
+
+OUT = out_dir(HERE)
 
 
 def ensure() -> bool:

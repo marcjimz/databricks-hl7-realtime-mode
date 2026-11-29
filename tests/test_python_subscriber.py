@@ -567,3 +567,12 @@ def test_durations_read_like_the_java_examples():
     assert subscriber.duration(["--duration=40"]) == 40
     assert subscriber.duration(["--duration=PT1M30S"]) == 90
     assert subscriber.duration([]) is None
+
+
+def test_the_client_is_generated_on_local_disk_when_the_example_runs_from_the_workspace():
+    """On /Workspace (a notebook, a Git folder) the generator's rmtree + mkdir of its models directory failed with
+    FileExistsError (dev, 2026-11-29): deletes aren't immediately visible there. Local disk is."""
+    ws = build.out_dir(Path("/Workspace/Users/someone@example.com/repo/examples/subscribers/python"))
+    assert not str(ws).startswith("/Workspace") and ws.name == "hl7_subscriptions_client_build"
+    local = Path("/home/someone/repo/examples/subscribers/python")
+    assert build.out_dir(local) == local / "generated"
