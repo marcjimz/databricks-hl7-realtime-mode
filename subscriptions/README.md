@@ -221,7 +221,8 @@ profile. Its rules, topic, and status carry over. Revoke your own grants by hand
 
 ## Step 7. Stop it
 
-`subscriptions/setup` → **Stop everything** stops the pipeline and the App. Deploying again, or starting the
+`subscriptions/setup` → set the **stop** widget to `yes` and run **Stop everything**: it stops the pipeline and the
+App. (Run all never stops anything.) Deploying again, or starting the
 pipelines and the App, resumes. The hub resumes from its checkpoint, so it never re-sends what it already delivered.
 
 ## Troubleshooting

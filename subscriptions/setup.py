@@ -39,6 +39,7 @@ dbutils.library.restartPython()
 # COMMAND ----------
 
 dbutils.widgets.text("target", "", "Target (subscriptions/targets/<target>.yml)")
+dbutils.widgets.dropdown("stop", "no", ["no", "yes"], "Stop everything (the last cell): yes to run it")
 
 # COMMAND ----------
 
@@ -177,15 +178,19 @@ if not beats:
 # MAGIC ## Stop everything
 # MAGIC
 # MAGIC Stops the hub pipeline and the App, so nothing bills while you're away. The registry's Lakebase project
-# MAGIC suspends by itself after 5 idle minutes. Start them again from the workspace, or redeploy.
+# MAGIC suspends by itself after 5 idle minutes. Start them again from the workspace, or redeploy. It runs only with the
+# MAGIC **stop** widget set to `yes`, so Run all never stops anything.
 
 # COMMAND ----------
 
-for name, p in pipelines().items():
-    w.pipelines.stop(p.pipeline_id)
-    print(f"stopped   {name}")
-try:
-    w.apps.stop(config.api_app)
-    print(f"stopped   {config.api_app}")
-except Exception as e:  # noqa: BLE001 - not deployed, or stopped already
-    print(f"skipped   {config.api_app}: {e}")
+if dbutils.widgets.get("stop") != "yes":
+    print("skipped   stop: set the stop widget to yes, then run this cell")
+else:
+    for name, p in pipelines().items():
+        w.pipelines.stop(p.pipeline_id)
+        print(f"stopped   {name}")
+    try:
+        w.apps.stop(config.api_app)
+        print(f"stopped   {config.api_app}")
+    except Exception as e:  # noqa: BLE001 - not deployed, or stopped already
+        print(f"skipped   {config.api_app}: {e}")
