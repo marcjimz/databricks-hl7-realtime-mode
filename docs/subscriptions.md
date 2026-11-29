@@ -5,14 +5,14 @@ arrive on its own Event Hub. Adding, changing, or cancelling a subscription is a
 deployment per subscription.
 
 ```
-App (as its own SP) ──PUT [{name, sql}]──► Subscription API (Databricks App, 2 instances, stateless)
-        │  GET ?wait=25 ─────────────────────►   caller = the SP the Apps proxy verified
-        │                                          shape check, then Databricks compiles the SQL (DESCRIBE QUERY)
-        │                                          against the app's own views: its errors pass through unchanged
-        │                                          store it as the app's own registry role (Lakebase)
+App (as its own SP) ──PUT {destination, [{name, sql}]}──► Subscription API (Databricks App, stateless)
+        │  GET ?wait=25 ──────────────────────────►   caller = the identity the Apps proxy verified; it forwards
+        │                                               the caller's token, so Databricks compiles the SQL AS THE
+        │                                               CALLER (DESCRIBE QUERY on the source): its errors pass through
+        │                                               registered on first contact; stored as its own registry role
         │                                                       │ rules
         │    silver_* topics ──► the app's subscription hub (edp_shared, or its team's own) ──► <catalog>.subscribers.<app>
-        └──────────────────────── consume with a UC-minted Event Hubs token ◄────────────────────────────┘
+        └───────────── consume with a token Unity Catalog mints from the app's OWN credential ◄──────────────┘
 ```
 
 - **Subscription API** (`src/subscription_api`, `resources/apps/subscription_api.yml`) is the only way to register
@@ -22,8 +22,9 @@ App (as its own SP) ──PUT [{name, sql}]──► Subscription API (Databrick
   - Databricks compiles the rule;
   - it stores the rule;
   - it waits for the hub.
-- **Registry** (`src/registry/registry.sql`, Lakebase Postgres): the apps' subscriptions and the platform's grants. Only
-  the API writes to it, and always as the calling app's own role.
+- **Registry** (`src/registry/registry.sql`, Lakebase Postgres): the apps, their destinations, subscriptions, and
+  status. Only the API writes to it, and always as the calling app's own role; an app's role and row are created on its
+  first call (`subscription_api.register`).
 - **Hub** (`hub/resources/subscription_hub.yml`, `src/pipelines/subscription_hub`, `src/hl7rt/engine.py`): one
   serverless pipeline per hub, with a flow per silver source, batching every `hub_trigger_interval_seconds` (default 1;
   SDP's default is 4 s). Each app's realtime rules run on its hub: `edp_shared` or its team's own (see "Two ways to
@@ -121,15 +122,6 @@ WHERE patient_id IN ('MRN050001', 'MRN050002', ...)
   rules (above). No record was delivered for a patient after their removal went live, in any run
   ([SCALABILITY.md](SCALABILITY.md)).
 
-## Data templates
-
-A template is the platform's named grant for one workflow: the silver sources and columns it needs, and no more.
-Templates are defined in Terraform (`subscriber_templates`) and granted to apps (`subscriber_apps.<app>.templates`); an
-app's views and grant are its own columns plus its templates'. A subscription that names a template
-(`"template": "ed-respiratory-monitoring"`) may read, filter on, and receive only that template's columns: the API
-refuses anything else with `TEMPLATE_DENIED`, the registry checks the source and fields again, and the hub runs the rule
-with the template's columns as its grant. Template changes apply to the hub at the subscription's next revision.
-
 ## Delivery tiers
 
 Each subscription has a tier: `realtime` (the default, for clinical work: the app's hub, as above; a delivery tier, not
@@ -143,15 +135,15 @@ app's own Event Hub. Its heartbeat is listed with tier `deferred` (and as `defer
 
 | Layer | What enforces it |
 |---|---|
-| Who is calling | The app calls the Subscription API with its own service principal's OAuth token. The Databricks Apps proxy authenticates it, sets `X-Forwarded-Email` to the SP's application ID, and overwrites any forged copy (tested). Anonymous calls get 401. |
-| No way around the API | App roles in the registry are NOLOGIN, granted only to the API's service principal. Apps have no login role and no Data API: the Lakebase Data API is off, and a direct connection as the SP is refused (tested). |
+| Who is calling | The app calls the Subscription API with its own OAuth token (a service principal's, or a person's). The Databricks Apps proxy authenticates it, sets `X-Forwarded-Email` to the SP's application ID (or the user's email), forwards the caller's token (`user_api_scopes: [sql]`), and overwrites any forged copy (tested). Anonymous calls get 401; a call the proxy forwarded no token for gets `401 CALLER_TOKEN_REQUIRED`. |
+| No way around the API | App roles in the registry are NOLOGIN, created by a SECURITY DEFINER function the API's role may only execute, and granted only to the API's service principal. Apps have no login role and no Data API: the Lakebase Data API is off, and a direct connection as the SP is refused (tested). |
 | Whose subscription | The API writes as the app's own role (`SET LOCAL ROLE`). Row-level security plus a trigger make the owner `current_user`, so an app can't read, change, or cancel another app's subscriptions, and the API can't write as itself. |
-| What it may read | Unity Catalog views per app (`<catalog>.sub_<app>.<source>`) expose only its granted fields (`subscriber_apps` in Terraform). Databricks compiles each rule against them, so an ungranted column or source is Databricks' own `UNRESOLVED_COLUMN` or `TABLE_OR_VIEW_NOT_FOUND`. Filtering on a column counts as reading it. The registry trigger re-checks the source and fields. |
+| What it may read | The caller's own Unity Catalog grants: Databricks compiles each rule **as the caller**, so a table it can't `SELECT` is Databricks' own `INSUFFICIENT_PERMISSIONS`, a wrong column `UNRESOLVED_COLUMN`. Entitlement is a group (`hl7-subscribers`: SELECT on the sources, CAN USE on the App and its warehouse, the `databricks-sql-access` entitlement). Status calls re-check access; a rule the caller can no longer read is disabled (`ACCESS_REVOKED`). Column masks and row filters aren't applied on delivery: the hub reads the source as the platform. |
 | What a rule may do | One SELECT of columns, from one source, with a WHERE filter: any Databricks built-in except functions that reach outside the record (network, secrets, JVM, AI, UDFs). No joins, subqueries, CTEs, set operations, aggregates, parameters, or multiple statements (`SQL_NOT_ALLOWED`). The hub re-checks each rule before evaluating it, granted columns included. |
-| Where results go | The registry assigns the destination (the app's own hub); a request can't name one. |
-| Which hub runs them | The platform assigns each app's hub (`subscriber_apps.<app>.subscription_hub`); a request can't choose one. A status counts only when it comes from the hub that runs the rule. |
+| Where results go | The app declares its own destination (topic and credential) with its first rules, once: a topic another app registered is refused (`DESTINATION_TAKEN`), and it can't change while the app has rules (`DESTINATION_IMMUTABLE`). A caller could name an unused topic the hub's Sender identity can write to: every subscriber already reads the same table, and clients act only on the `(subscriptionId, revision)` pairs they registered, so the harm is noise; scope the hub's Sender role to the subscriber topics. |
+| Which hub runs them | The platform assigns each app's hub (`apps.hub`, default `edp_shared`; a team hub is an admin `UPDATE`); a request can't choose one. A status counts only when it comes from the hub that runs the rule. |
 | What a team's hub may touch | Its Event Hubs identity reads only the silver hubs and writes only its apps' hubs (`hub_<name>_eventhubs`, ACCESS for its service principal only). Its registry role reads only its apps' rules and writes only rows of its own hub (row-level security, tested). |
-| Who can read results | Each app's hub is readable only by that app's own access connector (Data Receiver on that one hub). Its UC service credential `sub_<app>_eventhubs` grants ACCESS only to the app's SP. The app holds no Azure secret: Unity Catalog mints a short-lived Event Hubs token. |
+| Who can read results | Each app's topic is readable only through that app's own access connector (Data Receiver on that one hub), behind a UC service credential with ACCESS for the app's identity only. The app holds no Azure secret: Unity Catalog mints it a short-lived Event Hubs token; the API never touches credentials. |
 | Secrets | The SP's OAuth secret lives in the Databricks CLI profile (`~/.databrickscfg`). The settings file holds none, and the app refuses to start if it finds one there. |
 
 **Not covered yet:**
@@ -159,7 +151,8 @@ app's own Event Hub. Its heartbeat is listed with tier `deferred` (and as `defer
   `edp_shared` still runs as whoever deploys the main bundle, the registry owner, which bypasses RLS (its queries filter
   to its hub). In production, give it a service principal and a `hub_edp_shared` member role as for a team hub.
 - **Cancellation is a soft stop.** Re-declaring a cancelled name re-enables it under a new revision.
-- **No per-app quota.** One app may use its hub's whole rule cap.
+- **Revocation waits for the app.** Access is re-checked when the app calls the API (every 30 s in the examples); a
+  silent app keeps its rules until its next call or a platform cancel.
 - **App secrets.** Apps sign in with a service principal's OAuth secret in a CLI profile; production should use
   workload identity (Entra federated credentials) instead (docs/SCALABILITY.md).
 
@@ -169,11 +162,11 @@ The app stops with a reason instead of listening quietly:
 
 | Exit | When |
 |---|---|
-| 2 | A rule was refused: Databricks' own error, `SQL_NOT_ALLOWED`, `INVALID_NAME`, or `RULE_LIMIT_REACHED`. Nothing was applied. |
+| 2 | A rule was refused: Databricks' own error (`INSUFFICIENT_PERMISSIONS` when the caller can't read the source), `SQL_NOT_ALLOWED`, `INVALID_NAME`, `DESTINATION_*`, `APP_RULE_LIMIT_REACHED`, or `RULE_LIMIT_REACHED`. Nothing was applied. |
 | 3 | The hub can't run an accepted revision (FAILED, with Spark's error) |
 | 4 | The hub didn't confirm within 2 minutes, or isn't processing their sources (`HUB_STALE`: stopped pipeline) |
 | 5 | It signed in as something other than a service principal |
-| 6 | Its service principal isn't an onboarded subscriber app (`APP_NOT_ONBOARDED`) |
+| 6 | The platform hasn't configured the Event Hubs namespace (`NOT_CONFIGURED`) |
 
 While listening, it prints only notifications for the subscription revisions it just registered.
 - **Skipped:** matches for earlier revisions or other subscriptions still on the hub are counted as "skipped".
@@ -189,7 +182,8 @@ Every call carries the app's own SP token (`Authorization: Bearer …`). Every a
 
 | Call | Does |
 |---|---|
-| `PUT /api/v1/subscriptions` `{"subscriptions": [{"name", "sql"}]}` | Declares the app's full set. Atomic: if any rule is refused, nothing is applied (422, with Databricks' error per rule). Cancels what's no longer declared. Returns each revision, `unchanged`, the canonical query, and the destination. |
+| `GET /api/v1/connection` | What the caller needs and what's missing: `registered`, its destination, how to read its topic, its hub, the sources, the columns it can read, and its `access` per source (a live compile as the caller). Works before the first declare. |
+| `PUT /api/v1/subscriptions` `{"destination": {"topic", "credential"}, "subscriptions": [{"name", "sql"}]}` | Declares the app's full set; the destination is required the first time. Atomic: if any rule is refused, nothing is applied (422, with Databricks' error per rule). Cancels what's no longer declared. Returns each revision, `unchanged`, the canonical query, and the destination. |
 | `PUT /api/v1/subscriptions/{name}` `{"sql"}` | One subscription |
 | `DELETE /api/v1/subscriptions/{name}` | Cancel one (404 `NOT_FOUND_OR_INACCESSIBLE` if it isn't yours) |
 | `GET /api/v1/subscriptions?wait=N` | This app's subscriptions and the hub's state. With `wait`, holds until `READY` (the hub runs exactly these revisions and is processing), `FAILED`, or the wait ends (`PENDING` / `HUB_STALE`). |
@@ -244,32 +238,19 @@ platform builds it once, as a new governed source (a topic/table), and grants it
 
 ## Set up (bring your own service principal)
 
-Each subscriber app is an onboarding step, done once per app. It's scripted, so it survives a rebuilt environment.
+There is no per-app onboarding in the platform: an app is registered by its first call, and its grants decide what it
+may subscribe to. Entitling an app is a Unity Catalog task:
 
 1. **Create the app's service principal and its secret.** In the UI: Settings → Identity and access → Service
    principals → Add, then Secrets → Generate. Or from the CLI: `databricks service-principals create`, then
    `databricks service-principal-secrets-proxy create <id>`, writing the secret straight into the profile in step 3.
-2. **Declare the app** in `infra/azure/terraform.tfvars`:
-   ```hcl
-   subscriber_apps = {
-     "my-app" = {
-       application_id = "<the SP's application ID>"
-       templates      = []  # data templates from subscriber_templates, and/or its own sources and fields:
-       sources        = ["silver_observations"]
-       fields         = ["patient_id", "observation_cd_desc", "value_num", "units", "abnormal_flag"]
-       # subscription_hub = "lab_team"  # optional: a team's own hub (subscriber_hubs); default edp_shared
-     }
-   }
-   ```
-   Then `make up`, and `make demo dev`. Both are idempotent:
-   - **Terraform:** the app's hub `<catalog>.subscribers.my-app`, its access connector, and Data Receiver on that hub.
-   - **`make uc`:** the UC service credential `sub_my_app_eventhubs`, with ACCESS granted to the SP.
-   - **`make registry`** (also run by `make demo`):
-     - the app's NOLOGIN registry role and its binding;
-     - its views `<catalog>.sub_my_app.<source>`;
-     - CAN_USE on the Subscription API, and the API's read on those views.
-     - It also writes the app's settings to `examples/subscribers/apps/my-app.properties` (gitignored, no secrets),
-       rewritten every run because URLs change when the workspace is rebuilt.
+2. **Entitle it.** Add the SP to the subscribers group (`hl7-subscribers`), which holds SELECT on the sources, CAN USE
+   on the App and its warehouse, and the `databricks-sql-access` entitlement. Give it ACCESS on its own UC service
+   credential, whose identity has Event Hubs Data Receiver on the app's own topic. On dev, `subscriber_apps` in
+   `infra/azure/terraform.tfvars` plus `make up` create the topic, the connector, and the credential (`make uc` grants
+   ACCESS to the SP), and `make registry` writes the app's settings (profile, `api.app`, `destination.topic`,
+   `destination.credential`, the e2e fixtures; no secrets) to `examples/subscribers/apps/<app>.properties`.
+   In a customer workspace the admin creates the topic and credential by hand: [subscriptions/README.md](../subscriptions/README.md).
 3. **Add the SP's profile** to `~/.databrickscfg`, named after the app, then `chmod 600 ~/.databrickscfg`:
    ```ini
    [my-app]
@@ -348,8 +329,9 @@ How it reads the registry:
   API.
 - Dashboard viewers query as themselves, so they need access to that catalog.
 
-To revoke an app, remove it from `subscriber_apps` and run `make up`. `make registry` deletes its binding, so the API
-refuses it (`APP_NOT_ONBOARDED`), and the hub drops its rules at the next batch. Terraform deletes its hub and connector.
+To revoke an app, take it out of the subscribers group (or revoke its SELECT). Its next status call disables its rules
+(`ACCESS_REVOKED`) and the hub drops them at the next refresh; a silent app's rules can be cancelled by the platform. On
+dev, removing it from `subscriber_apps` and running `make up` deletes its topic, connector, and credential.
 
 The service credential is used directly. A UC **Kafka connection** wrapping it (Catalog → Create → Connection → Kafka →
 Service Credential) is a governance object for Lakeflow Connect ingestion. It doesn't give an outside app a token.
