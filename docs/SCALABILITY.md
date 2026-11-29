@@ -216,7 +216,7 @@ broker time minus the source record's broker time:
   is upstream of the hubs; one (03:32) hit only `bu_demo` (12.2 s against 3.5 s). Not traced.
 - **Edits:** 105 per app, all ACTIVE; times include the API call (the PUT) and the status poll (every 0.25 s).
 
-### Isolation harness (`examples/benchmarks/isolation.py`; results to be filled in from the dev run)
+### Isolation harness (`examples/benchmarks/isolation.py`; dev run of 2026-11-29)
 
 One broken subscriber must not disturb the others. The harness shows it with measurements, on dev, over the Epic table
 source: 40 healthy virtual apps with 40 rules each (1,600 rules; one in ten an expression rule; the apps share the two
@@ -224,11 +224,11 @@ dev subscriber topics) and four special apps, each the fault of one scenario. Vi
 first contact would register a real one (`subscription_api.register`, as the owner), and their rules go through the
 registry's `subscribe` as the app's role: the trigger, RLS, quota, and cap apply; the warehouse compile is skipped.
 
-| Scenario | Injection (10 min, between a 10-min pre window and a 10-min recovery) | What must hold |
+| Scenario | Injection (8 min, between a 5-min pre window and a 5-min recovery) | What must hold |
 |---|---|---|
 | `baseline` | nothing | the reference |
-| `bad-rule` | `iso-bad` registers `WHERE CAST(patient_id AS INT) > 0`: compiles, fails on every record (expression path) | FAILED for that rule alone |
-| `dead-topic` | `iso-broken`'s Event Hub is deleted, then recreated when the injection ends | only its circuit opens; its rows drain in order, once |
+| `bad-rule` | `iso-bad` registers `WHERE CAST(patient_id AS INT) > 0`: compiles, fails on every record (expression path; the hub runs with ANSI on, as the SQL editor does) | FAILED for that rule alone |
+| `dead-topic` | `iso-broken`'s Event Hub is deleted, then recreated when the injection ends | only its circuit opens; its rows drain once, completely |
 | `slow-consumer` | a consumer reads `iso-slow`'s topic with a 1 s sleep per message | nothing: consumer lag never reaches the hub |
 | `churn` | `iso-churn` edits its rules 30 times a minute (census swaps: new revisions) | the healthy tail holds |
 | `churn+dead-topic` | both | both |
@@ -249,11 +249,27 @@ Pass criteria (`verdict`, the injection window against the pre window):
 | I2 | healthy duplicates (injection + recovery) | 0 |
 | I3 | circuits opened | only the scenario's broken app (`dead-topic`: `iso-broken`); none otherwise |
 | I4 | apps with parked rows at the end of the injection; rows left after the recovery | only the broken app; none |
-| I5 | apps with FAILED rules | only `iso-bad` in `bad-rule`; none otherwise |
+| I5 | apps with FAILED rules | exactly `iso-bad` in `bad-rule` (the injected rule must fail); none otherwise |
 | I6 | largest gap between batches | ≤ 30 s |
-| I7 | the broken app's rows after its topic is back | 0 duplicates, 0 order violations (`source_ts` never goes back within a partition), nothing left parked |
+| I7 | the broken app's rows after its topic is back | 0 duplicates, nothing left parked. `source_ts` regressions within a partition are reported next to the healthy topics' (rows within a batch aren't time-sorted: healthy topics show 4 per window, 365 under churn), not judged; the drainer's `seq` order is proven in `tests/test_delivery.py` |
 
-Results: pending the dev run (one `results/<scenario>.json` and markdown table per scenario).
+Results (dev, 2026-11-29; 44 apps, 1,642 rules over the Epic table, about 800 notifications/s to the healthy topics;
+`age_ms` p50 about 5.9 s of the delivery figure is the table's own commit cadence):
+
+| Scenario | Healthy p99 pre → injection (steady) | Dups | Circuits opened | Parked at end / left | FAILED | Largest batch gap | Verdict |
+|---|---|---|---|---|---|---|---|
+| `baseline` | 8.00 → 7.74 s | 0 | none | none / none | none | 5.3 → 5.8 s | PASS |
+| `churn+dead-topic` | 8.58 → 8.74 s | 0 | `iso-broken` only | none / none | none | 6.5 → 7.1 s | PASS (433 parked rows drained once, 0 duplicates) |
+| `bad-rule` | RERUN_BAD_RULE |
+| `dead-topic` | RERUN_DEAD_TOPIC |
+| `slow-consumer` | RERUN_SLOW_CONSUMER |
+| `churn` | RERUN_CHURN |
+
+The first run also taught two things, both fixed before the rerun of the last four rows: the hub pipeline had no ANSI
+mode, so the bad rule's `CAST` returned NULL and matched nothing instead of failing (the SQL editor would have raised;
+`spark.sql.ansi.enabled` is now set on both hub pipelines); and the harness held one Lakebase connection idle across
+its windows, which Lakebase closes (it now reconnects, as the hub's client does). The hub's own phases in every window:
+collect p99 about 1 s, match p99 under 0.2 s, bind under 0.1 s, deliver p99 0.7–0.9 s, status 13 ms.
 
 ## Test plan
 
