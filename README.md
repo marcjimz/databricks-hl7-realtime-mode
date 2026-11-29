@@ -15,7 +15,7 @@ own Event Hubs topic within seconds. Unity Catalog decides who may subscribe: th
 ## Pre-requisites
 
 Azure
-- An Event Hubs namespace for subscribers, separate from ingest
+- An Event Hubs namespace for subscribers, separate from ingest (`eh_namespace`)
   - one topic (event hub) per app
 - An **access connector** (managed identity) for the hub
   - *Azure Event Hubs Data Sender* on that namespace
@@ -24,11 +24,11 @@ Azure
 
 Databricks (serverless compute, Lakebase, and Databricks Apps enabled)
 - **UC service credentials** wrapping those connectors — no keys anywhere
-  - the hub's: `ACCESS` to the deployer
+  - the hub's (`eh_service_credential`): `ACCESS` to the deployer
   - each app's: `ACCESS` to the app's service principal
-- Group **`hl7-subscribers`**; each app's service principal joins it
+- Group **`hl7-subscribers`** (`subscriber_group`); each app's service principal joins it
   - `SELECT` on the source table, `USE CATALOG`, `USE SCHEMA`
-  - `CAN USE` on a serverless SQL warehouse
+  - `CAN USE` on a serverless SQL warehouse (`warehouse`)
   - the `databricks-sql-access` entitlement
 - The deployer
   - `USE CATALOG` and `CREATE SCHEMA` on the catalog
@@ -37,6 +37,8 @@ Databricks (serverless compute, Lakebase, and Databricks Apps enabled)
   - `CAN MANAGE` on the warehouse
   - may create a Lakebase project and a Databricks App
 
+Every name above is a bundle variable (in parentheses), set per target in `databricks.yml`, never in the code; the
+bundle grants the group `CAN USE` on the App and lets every workspace user open it (`app_viewers`).
 `make preflight` checks these, read-only; `make deploy` prints the `GRANT`s for the group as copy-paste SQL.
 
 ## Configure
