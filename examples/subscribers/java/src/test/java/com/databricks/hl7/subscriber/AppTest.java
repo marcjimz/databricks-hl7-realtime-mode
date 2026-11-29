@@ -110,4 +110,29 @@ class AppTest {
     void theApiIsHttpsOnly() {
         assertThrows(IllegalArgumentException.class, () -> Api.connect("http://example.com", () -> "t"));
     }
+
+    // --- The destination: both settings or neither (the Python example's destination()) -----------------------------
+    @Test
+    void theDestinationIsBothSettingsOrNeither() {
+        var p = new java.util.Properties();
+        assertNull(App.destination(p), "none: the API keeps the one declared before");
+        p.setProperty("destination.topic", " cat.subscribers.my-app ");
+        assertThrows(IllegalArgumentException.class, () -> App.destination(p), "one without the other is a mistake");
+        p.setProperty("destination.credential", "sub_my_app_eventhubs");
+        var d = App.destination(p);
+        assertEquals("cat.subscribers.my-app", d.getTopic());
+        assertEquals("sub_my_app_eventhubs", d.getCredential());
+        assertEquals(List.of("destination.topic", "destination.credential"), App.DESTINATION_SETTINGS);
+    }
+
+    @Test
+    void theDeclareBodyCarriesTheDestinationOnlyWhenGiven() {
+        var rules = new java.util.LinkedHashMap<String, String>();
+        rules.put("k", "SELECT patient_id FROM silver_observations WHERE value_num > 6");
+        assertNull(Api.declared(rules).getDestination());
+        assertNull(Api.declared(rules, null).getDestination(), "registered: the API has it");
+        var d = Api.declared(rules, new com.databricks.hl7.subscriber.api.model.Destination().topic("t").credential("c"));
+        assertEquals("t", d.getDestination().getTopic());
+        assertEquals(1, d.getSubscriptions().size());
+    }
 }

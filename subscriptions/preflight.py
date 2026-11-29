@@ -4,16 +4,18 @@
 # MAGIC
 # MAGIC Run this **before** deploying anything (subscriptions/README.md, step 1). It's read-only: it creates, changes,
 # MAGIC and starts nothing. It checks the source table the hub would read, the platform features the subscription layer
-# MAGIC needs (Lakebase, Databricks Apps, a SQL warehouse, UC service credentials, network to Event Hubs and PyPI), and
-# MAGIC your grants.
+# MAGIC needs (Lakebase, Databricks Apps, a serverless SQL warehouse, UC service credentials, network to Event Hubs and
+# MAGIC PyPI), your grants, and the subscribers group's: the Subscription API compiles every rule **as its caller** on
+# MAGIC that warehouse (`DESCRIBE QUERY`), so this runs the same statement as you.
 # MAGIC
 # MAGIC **It prints no row values.** Only schema, table metadata, counts, rates, and null percentages; the one exception
 # MAGIC is the count per `msg_type` code (e.g. `ADT^A04`), which helps write a first rule: turn `show_msg_types` off to
 # MAGIC skip it.
 # MAGIC
 # MAGIC 1. Attach **serverless** compute.
-# MAGIC 2. Set the widgets: the source table (`catalog.schema.table`) is required; the Event Hubs namespace and a UC
-# MAGIC    service credential are optional (they test the network path and your ACCESS on it).
+# MAGIC 2. Set the widgets: the source table (`catalog.schema.table`) is required; the SQL warehouse (by name) is the
+# MAGIC    one the API will compile on; the Event Hubs namespace and a UC service credential are optional (they test the
+# MAGIC    network path and your ACCESS on it); the subscribers group is the one your target names (`subscriber_group`).
 # MAGIC 3. **Run all**, then share the summary at the bottom (the table and the JSON under it).
 
 # COMMAND ----------
@@ -36,6 +38,8 @@ dbutils.widgets.text("eventhubs_namespace", "", "3. Event Hubs namespace name (o
 dbutils.widgets.text("eventhubs_credential", "", "4. UC service credential to test (optional)")
 dbutils.widgets.dropdown("show_msg_types", "yes", ["yes", "no"], "5. Count per msg_type code")
 dbutils.widgets.text("max_scan_gb", "50", "6. Skip the table scans above this size (GB)")
+dbutils.widgets.text("warehouse", "", "7. SQL warehouse name (the API compiles rules on it)")
+dbutils.widgets.text("subscriber_group", "hl7-subscribers", "8. Subscribers group (target: subscriber_group)")
 
 # COMMAND ----------
 
@@ -45,6 +49,8 @@ NAMESPACE = dbutils.widgets.get("eventhubs_namespace").strip().removesuffix(".se
 CREDENTIAL = dbutils.widgets.get("eventhubs_credential").strip()
 SHOW_MSG_TYPES = dbutils.widgets.get("show_msg_types") == "yes"
 MAX_SCAN_BYTES = float(dbutils.widgets.get("max_scan_gb") or 50) * 1e9
+WAREHOUSE = dbutils.widgets.get("warehouse").strip()
+GROUP = dbutils.widgets.get("subscriber_group").strip() or "hl7-subscribers"
 PARTS = SOURCE.split(".")
 CATALOG, SCHEMA, TABLE = PARTS if len(PARTS) == 3 else (None, None, None)
 SUBS_CATALOG = dbutils.widgets.get("subscriptions_catalog").strip() or CATALOG
@@ -262,7 +268,7 @@ if TABLE_OK:
 
 # COMMAND ----------
 
-# MAGIC %md ## C. Platform: Lakebase, Apps, warehouses, service credentials, network
+# MAGIC %md ## C. Platform: Lakebase, Apps, the warehouse, service credentials, network
 
 # COMMAND ----------
 
@@ -290,6 +296,29 @@ if whs is not None:
                                                                      lambda x=x: _my_level("warehouses", x["id"]))}
                            for x in whs]  # fmt: skip
     record("platform", "SQL warehouses", "PASS" if whs else "FAIL", FACTS["warehouses"])
+
+# The API's warehouse: the one the target names. It must be serverless (a stopped classic one takes minutes to start,
+# and the Apps proxy cuts a declare that waits for it), and the subscribers need CAN USE on it.
+WH = next((x for x in whs or [] if x.get("name") == WAREHOUSE), None) if WAREHOUSE else None
+if not WAREHOUSE:
+    record("platform", "the API's warehouse", "WARN", "set the warehouse widget to the one your target names")
+elif WH is None:
+    record("platform", "the API's warehouse", "FAIL", f"no SQL warehouse named {WAREHOUSE!r}")
+else:
+    you = attempt("platform", "your warehouse permission", lambda: _my_level("warehouses", WH["id"])) or []
+    FACTS["warehouse"] = {"name": WAREHOUSE, "id": WH["id"], "serverless": bool(WH.get("enable_serverless_compute")),
+                          "state": WH.get("state"), "you": you}  # fmt: skip
+    serverless = FACTS["warehouse"]["serverless"]
+    slow = "not serverless: a stopped one starts in minutes, and the Apps proxy cuts a declare that waits for it"
+    record("platform", "the API's warehouse", "PASS" if serverless else "WARN",
+           f"{WAREHOUSE} ({WH.get('state')}): " + ("serverless" if serverless else slow))  # fmt: skip
+    can_use = bool({"CAN_USE", "CAN_MANAGE", "IS_OWNER"} & set(you))
+    record(
+        "platform",
+        "your CAN USE on it",
+        "PASS" if can_use else "WARN",
+        f"you have {you}" if you else "none found (an admin or owner compiles anyway; the group needs CAN USE)",
+    )
 creds = attempt("platform", "service credentials", lambda: rest(
     "GET", "/api/2.1/unity-catalog/credentials", query={"purpose": "SERVICE"}).get("credentials", []))  # fmt: skip
 if creds is not None:
@@ -322,25 +351,56 @@ for host, port in targets:
 
 # COMMAND ----------
 
-# MAGIC %md ## D. Your grants (directly, through your groups, or inherited)
+# MAGIC %md ## D. The API's compile, as you
+
+# COMMAND ----------
+
+# The Subscription API's exact path: DESCRIBE QUERY on the warehouse through the statement API, as the caller, in the
+# table's catalog and schema. What it answers you here, it answers an app in the group the same way.
+if TABLE_OK and WH is not None:
+    import time
+
+    def describe():
+        r = w.statement_execution.execute_statement(warehouse_id=WH["id"], catalog=CATALOG, schema=SCHEMA,
+                                                    statement=f"DESCRIBE QUERY SELECT * FROM {Q}",
+                                                    wait_timeout="50s")  # fmt: skip
+        while r.status.state.value in ("PENDING", "RUNNING"):
+            time.sleep(1)
+            r = w.statement_execution.get_statement(r.statement_id)
+        if r.status.state.value != "SUCCEEDED":
+            raise RuntimeError(r.status.error.message if r.status.error else r.status.state.value)
+        return len((r.result.data_array if r.result else None) or [])
+
+    columns = attempt("compile", f"DESCRIBE QUERY SELECT * FROM {SOURCE}", describe)
+    if columns is not None:
+        FACTS["describe_query_columns"] = columns
+        record("compile", f"DESCRIBE QUERY SELECT * FROM {SOURCE}", "PASS",
+               f"{columns} columns, as you, on {WAREHOUSE} (the API compiles rules this way)")  # fmt: skip
+elif TABLE_OK:
+    record("compile", "DESCRIBE QUERY as you", "WARN", "skipped: set the warehouse widget")
+
+# COMMAND ----------
+
+# MAGIC %md ## E. Grants: yours (directly, through your groups, or inherited) and the subscribers group's
 
 # COMMAND ----------
 
 
-def privileges(securable, name):
-    """Yours, directly or through an account group. Workspace-local groups (e.g. admins) aren't UC principals."""
+def privileges(securable, name, principal=None):
+    """`principal`'s effective privileges on the securable; without one, yours, directly or through an account group.
+    Workspace-local groups (e.g. admins) aren't UC principals."""
     out, found = set(), False
-    for principal in [me.user_name, *GROUPS[:25]]:
+    for p in [principal] if principal else [me.user_name, *GROUPS[:25]]:
         try:
             res = rest("GET", f"/api/2.1/unity-catalog/effective-permissions/{securable}/{name}",
-                       query={"principal": principal})  # fmt: skip
+                       query={"principal": p})  # fmt: skip
         except NotFound:
             continue
         found = True
         for a in res.get("privilege_assignments", []):
-            out |= {p.get("privilege") for p in a.get("privileges", [])}
+            out |= {x.get("privilege") for x in a.get("privileges", [])}
     if not found:
-        raise RuntimeError("no principal of yours is known to Unity Catalog")
+        raise RuntimeError(f"{principal or 'no principal of yours'} is not known to Unity Catalog")
     return out
 
 
@@ -373,6 +433,28 @@ for securable, name, need in checks:
     ok = bool(owner) or "ALL_PRIVILEGES" in have or need <= have
     record("grants", f"{securable} {name}", "PASS" if ok else "WARN",
            (owner or f"have {sorted(have)}") + ("" if ok else f"; needs {sorted(need - have)}"))  # fmt: skip
+# The subscribers group: what the API's callers need to compile a rule on the table (setup prints these GRANTs).
+FACTS["group_grants"] = {}
+if TABLE_OK:
+    for securable, name, need in (("table", SOURCE, {"SELECT"}), ("schema", f"{CATALOG}.{SCHEMA}", {"USE_SCHEMA"}),
+                                  ("catalog", CATALOG, {"USE_CATALOG"})):  # fmt: skip
+        try:
+            have = privileges(securable, name, GROUP)
+        except RuntimeError as e:
+            record("grants", f"group {GROUP}", "WARN", f"{e}: create the group (account or workspace) and add each "
+                   "subscriber's service principal to it")  # fmt: skip
+            break
+        except Exception as e:  # noqa: BLE001
+            record("grants", f"group {GROUP}: {securable} {name}", "FAIL", f"{type(e).__name__}: {e}")
+            continue
+        FACTS["group_grants"][f"{securable} {name}"] = sorted(have)
+        ok = "ALL_PRIVILEGES" in have or need <= have
+        record(
+            "grants",
+            f"group {GROUP}: {securable} {name}",
+            "PASS" if ok else "WARN",
+            f"has {sorted(have)}" + ("" if ok else f"; needs {sorted(need - have)} (setup prints the GRANT)"),
+        )
 if FACTS.get("metastore_id"):
     have = attempt("grants", "metastore", lambda: privileges("metastore", FACTS["metastore_id"]))
     if have is not None:
@@ -406,7 +488,8 @@ record("verdict", "row ID for the hub", "PASS" if offset else "FAIL",
 record("verdict", "source timestamp", "PASS" if FACTS["suggested"]["subscription_table_ts"] else "FAIL",
        FACTS["suggested"]["subscription_table_ts"] or "no timestamp column")  # fmt: skip
 for need, ok in (("Lakebase", "lakebase_projects" in FACTS), ("Databricks Apps", "apps" in FACTS),
-                 ("a SQL warehouse", bool(FACTS.get("warehouses"))),
+                 ("a serverless SQL warehouse", bool(FACTS.get("warehouse", {}).get("serverless"))),
+                 ("DESCRIBE QUERY as you", "describe_query_columns" in FACTS),
                  ("PyPI from serverless", FACTS["network"].get("pypi.org:443", False))):  # fmt: skip
     record("verdict", need, "PASS" if ok else "FAIL", "available" if ok else "missing: see above")
 

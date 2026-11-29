@@ -1,16 +1,13 @@
-"""Reading this app's own Event Hub with no Azure secret and no permission on any credential. The Subscription API
-issues a short-lived Entra token for the app's topic (get_topic_token: from the app's service credential
-sub_<app>_eventhubs, whose identity has Data Receiver on this app's hub only), Kafka gets it through the OAUTHBEARER
-callback, and the client follows Microsoft's Event Hubs guidance. (= the Java platform/EventHubs.)
+"""Reading this app's own Event Hub with no Azure secret. Unity Catalog issues a short-lived Entra token from the app's
+own service credential (the one it declared as its destination; it holds ACCESS on it, and the credential's identity has
+Event Hubs Data Receiver on this app's hub only), Kafka gets it through the OAUTHBEARER callback, and the client follows
+Microsoft's Event Hubs guidance. (= the Java platform/EventHubs.)
 """
 
 import threading
 import time
-from datetime import datetime
 
-import api
 from databricks.sdk.service.catalog import GenerateTemporaryServiceCredentialAzureOptions
-from hl7_subscriptions_client.api.subscriptions import get_topic_token
 
 REFRESH_MARGIN = 300  # seconds before expiry
 
@@ -30,30 +27,23 @@ class Tokens:
             if self._current is None or self._clock() > self._current[1] - REFRESH_MARGIN:
                 token = self._fetch()
                 if not token or not token[0]:
-                    raise RuntimeError("the Subscription API returned no Event Hubs token")
+                    raise RuntimeError("Unity Catalog returned no Event Hubs token")
                 self._current = token
             return self._current
 
 
-def from_api(client) -> tuple[str, float]:
-    """One token for this app's topic from the Subscription API, which issues it from the app's credential. A refusal
-    is api.ApiError, e.g. 503 TOKEN_UNAVAILABLE, whose message names the GRANT the platform hasn't made."""
-    t = api.call(get_topic_token, client)
-    return t.token, datetime.fromisoformat(t.expires_at).timestamp()
-
-
-def tokens_for(client) -> Tokens:
-    """The tokens this app reads its topic with: from the API, asked for again REFRESH_MARGIN before they expire."""
-    return Tokens(lambda: from_api(client))
-
-
 def mint(workspace, credential: str, scope: str) -> tuple[str, float]:
-    """One token straight from Unity Catalog: PERMISSION_DENIED unless this identity has ACCESS on `credential`. An app
-    has none (the API issues its token), so only the e2e calls this, to show that."""
+    """One token from Unity Catalog for `scope`: PERMISSION_DENIED unless this identity has ACCESS on `credential`. The
+    credential is the app's own (its destination); the scope comes from the Subscription API (get_connection)."""
     c = workspace.credentials.generate_temporary_service_credential(
         credential_name=credential, azure_options=GenerateTemporaryServiceCredentialAzureOptions(resources=[scope])
     )
     return c.azure_aad.aad_token, c.expiration_time / 1000
+
+
+def tokens_for(workspace, credential: str, scope: str) -> Tokens:
+    """The tokens this app reads its topic with: minted from its own credential, again REFRESH_MARGIN before expiry."""
+    return Tokens(lambda: mint(workspace, credential, scope))
 
 
 def _oauth_cb(tokens: Tokens):

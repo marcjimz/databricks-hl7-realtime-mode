@@ -3,6 +3,7 @@ dbutils.library.restartPython() imports is gone after it, so later cells must im
 setup.py's `sys` was imported only before the restart (NameError)."""
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,32 @@ def imported(tree) -> set[str]:
         elif isinstance(node, ast.ImportFrom):
             names |= {a.asname or a.name for a in node.names}
     return names
+
+
+def _widgets(path: Path) -> set[str]:
+    return set(re.findall(r'dbutils\.widgets\.(?:text|dropdown)\(\s*"([^"]+)"', path.read_text()))
+
+
+def test_the_setup_notebooks_configure_nothing_per_app():
+    """Self-service: setup registers hubs and prints the admin grants; the preflight checks the group and the API's
+    compile path as you; neither onboards an app or builds its views."""
+    for path in (ROOT / "subscriptions/setup.py", ROOT / "subscriptions/preflight.py"):
+        text = path.read_text().lower()
+        for word in ("onboard", "subscriber_apps", "sub_<app>", "views", "template"):
+            assert word not in text, f"{path.name}: {word}"
+    setup = (ROOT / "subscriptions/setup.py").read_text()
+    assert "registry.before_deploy(w, config)" in setup and "registry.after_deploy(w, config)" in setup
+    assert "grants" in setup and "subscribers group" in setup, "the cell says what after_deploy prints"
+    assert _widgets(ROOT / "subscriptions/setup.py") == {"target", "stop"}
+
+
+def test_the_preflight_runs_the_apis_compile_path_as_you_and_checks_the_group():
+    text = (ROOT / "subscriptions/preflight.py").read_text()
+    assert {"warehouse", "subscriber_group", "source_table"} <= _widgets(ROOT / "subscriptions/preflight.py")
+    assert "DESCRIBE QUERY SELECT * FROM" in text and "statement_execution.execute_statement" in text, "the API's path"
+    assert "def privileges(securable, name, principal=None)" in text and "privileges(securable, name, GROUP)" in text
+    assert "enable_serverless_compute" in text and "a serverless SQL warehouse" in text, "warns on a classic warehouse"
+    assert '"CAN_USE"' in text, "your CAN USE on the warehouse"
 
 
 @pytest.mark.parametrize("path", NOTEBOOKS, ids=lambda p: str(p.relative_to(ROOT)))

@@ -7,12 +7,16 @@
 # MAGIC from your target file, `subscriptions/targets/<target>.yml` in this Git folder. Start from `target.example.yml`;
 # MAGIC the `targets/` folder is gitignored, so your values stay out of git. The bundle deploys with the same file.
 # MAGIC
-# MAGIC Set the **target** widget, then run the cells in order:
+# MAGIC Self-service: nothing is set up per app. An app (its service principal, or you from a notebook) joins the
+# MAGIC subscribers group, declares its own destination on its first call, and reads what its own grants allow; the API
+# MAGIC compiles every rule as its caller. Set the **target** widget, then run the cells in order:
 # MAGIC
 # MAGIC 1. **Your target**: loads and prints the settings the steps below use.
-# MAGIC 2. **Before you deploy the bundle**: the registry, your apps (roles, bindings, views), and the hub's schema.
+# MAGIC 2. **Before you deploy the bundle**: the registry (its Lakebase project and schema), the hubs, and the hub's
+# MAGIC    schema.
 # MAGIC 3. Deploy the bundle in `subscriptions/` (target `<target>`), and start the App.
-# MAGIC 4. **After you deploy the bundle and start the App**: the App's grants, and access to it for each app.
+# MAGIC 4. **After you deploy the bundle and start the App**: the App's registry role, then the admin grants it prints
+# MAGIC    for you to run once (SELECT for the subscribers group, CAN USE on the warehouse, the entitlement).
 # MAGIC 5. **Status** and **Stop everything** whenever you need them.
 # MAGIC
 # MAGIC Every step can run again safely. Use **environment version 4** (Python 3.12) in the notebook's Environment
@@ -94,9 +98,10 @@ print(json.dumps(asdict(config), indent=2))
 # MAGIC %md
 # MAGIC ## 2. Before you deploy the bundle
 # MAGIC
-# MAGIC Creates (or repairs) the Lakebase project and the registry in it, onboards the apps in your target (each one's
-# MAGIC role, binding, and templates), creates their views `<catalog>.sub_<app>.<source>` over your tables, and the hub
-# MAGIC pipelines' schema. A new Lakebase project takes a few minutes to get its endpoint; this waits for it.
+# MAGIC Creates (or repairs) the Lakebase project and the registry in it (its schema, the Subscription API's functions,
+# MAGIC row-level security; the Lakebase Data API off), registers `edp_shared` and any team hubs, and creates the hub
+# MAGIC pipelines' schema. Nothing per app. A new Lakebase project takes a few minutes to get its endpoint; this waits
+# MAGIC for it.
 
 # COMMAND ----------
 
@@ -109,16 +114,21 @@ registry.before_deploy(w, config)
 # MAGIC
 # MAGIC Deploy the bundle in this Git folder's `subscriptions/` folder with target `<target>` (open
 # MAGIC `subscriptions/databricks.yml`, then deploy from the bundle's deployments panel). It creates the Subscription
-# MAGIC API app and the hub pipeline, `hl7rt-<target>-hub-edp_shared`.
-# MAGIC Then start the app (its page under Compute, Apps), and continue below once it is running.
+# MAGIC API app (every workspace user may open it: its page is the guide) and the hub pipeline,
+# MAGIC `hl7rt-<target>-hub-edp_shared`. Then start the app (its page under Compute, Apps), and continue below once it
+# MAGIC is running.
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ## 4. After you deploy the bundle and start the App
 # MAGIC
-# MAGIC The App's service principal may act for every onboarded app in the registry and read the apps' views, and each
-# MAGIC app's principal may call the App. Run it again whenever you change the apps in your target (after step 2).
+# MAGIC The App's service principal joins `subscription_service` in the registry, so it can act for every app that
+# MAGIC registers. Then this prints the grants an admin makes **once**, as copy-paste: `SELECT` on your tables, `USE
+# MAGIC CATALOG`, and `USE SCHEMA` for the subscribers group, `CAN USE` on the warehouse, the Databricks SQL access
+# MAGIC entitlement, and the hub identity's `SELECT` and `ACCESS` on the Sender credential. Run them in a SQL editor (or
+# MAGIC the CLI, for the two commands). Entitling an app is then: add its service principal to the group, and grant it
+# MAGIC `ACCESS` on its own service credential.
 
 # COMMAND ----------
 
@@ -129,8 +139,8 @@ registry.after_deploy(w, config)
 # MAGIC %md
 # MAGIC ## Status
 # MAGIC
-# MAGIC The App, the hub pipeline, and the hub's heartbeats in the registry: a hub writes one per source every
-# MAGIC micro-batch, so an old one means a stopped hub, not a quiet table.
+# MAGIC The App, the hub pipeline, the apps that have registered, and the hub's heartbeats in the registry: a hub writes
+# MAGIC one per source every micro-batch, so an old one means a stopped hub, not a quiet table.
 
 # COMMAND ----------
 
@@ -162,10 +172,17 @@ for name in PIPELINES:
 
 db, _, _ = registry.connect(w, config)
 try:
+    apps = db.run("SELECT app_name, hub, destination_topic, (SELECT count(*) FROM subscription_registry.subscriptions "
+                  "s WHERE s.owner = a.app_role AND s.enabled) FROM subscription_registry.apps a "
+                  "ORDER BY app_name")  # fmt: skip
     beats = db.run("SELECT hub, tier, source, last_batch_at, batch_id, rules FROM subscription_registry.hub_heartbeat "
                    "ORDER BY hub, tier, source")  # fmt: skip
 finally:
     db.close()
+for name, hub, topic, rules in apps:
+    print(f"app       {name}: hub {hub}, {rules} enabled rules -> {topic or 'no destination yet'}")
+if not apps:
+    print("app       none registered yet (an app registers itself on its first call to the API)")
 now = datetime.now(timezone.utc)
 for hub, tier, source, at, batch, rules in beats:
     print(f"heartbeat {hub} {tier} {source}: batch {batch}, {rules} rules, {(now - at).total_seconds():.0f} s ago")

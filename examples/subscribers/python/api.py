@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 import httpx2
 from hl7_subscriptions_client import Client
-from hl7_subscriptions_client.models import Declared, Error, Item, Refusal, RefusedResult
+from hl7_subscriptions_client.models import Declared, Destination, Error, Item, Refusal, RefusedResult
 
 EXCHANGE_MARGIN = 60  # seconds before an exchanged token expires
 
@@ -117,6 +117,10 @@ def call(operation, client: Client, **kwargs):
     raise ApiError(int(r.status_code), r.parsed, r.content)
 
 
-def declared(subscriptions: dict[str, str]) -> Declared:
-    """The request body for a declare or validate call: name -> SQL, in order."""
-    return Declared(subscriptions=[Item(name=name, sql=sql) for name, sql in subscriptions.items()])
+def declared(subscriptions: dict[str, str], destination: dict[str, str] | None = None) -> Declared:
+    """The request body for a declare or validate call: name -> SQL, in order, and the app's destination ({topic,
+    credential}) when it has one to declare: required the first time, optional (the same one) afterwards."""
+    body = Declared(subscriptions=[Item(name=name, sql=sql) for name, sql in subscriptions.items()])
+    if destination:
+        body.destination = Destination(topic=destination["topic"], credential=destination["credential"])
+    return body

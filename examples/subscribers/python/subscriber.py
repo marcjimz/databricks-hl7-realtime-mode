@@ -1,24 +1,30 @@
 """An example subscriber app in Python, run from the repo root. Signs in as its own Databricks service principal,
 declares my_subscriptions.py to the Subscription API (through the client generated from its contract,
 docs/api/openapi.json), waits until the hub runs exactly those revisions, then prints the notifications that arrive on
-its own Event Hub. The API does the rest: Databricks compiles each rule, the registry keeps it, the hub runs it.
+its own Event Hub. The API does the rest: Databricks compiles each rule as this app, the registry keeps it, the hub runs
+it.
 
     uv run python examples/subscribers/python/subscriber.py [file.properties] [key=value ...] [--duration=40] [--e2e]
 
-Nothing is silent. Exit 2: a rule was refused (Databricks' error, or a shape the hub won't run). 3: the hub can't run
-one. 4: the hub didn't confirm in time or isn't processing. 5: not signed in as the identity the settings name (a
-service principal unless identity=user). 6: this identity isn't an onboarded subscriber app.
+Nothing is silent. Exit 2: a rule was refused (Databricks' error, or a shape the hub won't run), or the destination was
+(DESTINATION_REQUIRED, DESTINATION_TAKEN, DESTINATION_IMMUTABLE). 3: the hub can't run one. 4: the hub didn't confirm in
+time or isn't processing. 5: not signed in as the identity the settings name (a service principal unless identity=user).
+6: this identity isn't set up as a subscriber: it can't see the Subscription API's App (CAN USE), the platform hasn't
+configured the API (NOT_CONFIGURED), or it holds no ACCESS on its own service credential.
 
-Settings: only databricks.profile (the service principal's Databricks CLI profile) and api.app (the Subscription API's
-Databricks App name; its URL is looked up, so a rebuilt workspace needs no change; api.url overrides it). Its topic
-and Kafka bootstrap servers come from the API (get_connection), and so does its Kafka token (get_topic_token): it needs
-CAN USE on the API's App and no permission on any Unity Catalog credential. The settings are read from the file
-(default subscriber.properties, else the one file in examples/subscribers/apps/, which `make registry` writes) plus
-key=value arguments. --e2e runs the end-to-end checks instead. (= the Java example's App.)
+Settings: databricks.profile (the service principal's Databricks CLI profile), api.app (the Subscription API's
+Databricks App name; its URL is looked up, so a rebuilt workspace needs no change; api.url overrides it), and the app's
+destination, destination.topic (its own Event Hub) and destination.credential (the Unity Catalog service credential it
+reads it with), needed on its first declare and kept by the API from then on (an app already registered may leave them
+out). Self-service: nothing is configured per app by the platform; what the app may read is its own Unity Catalog
+grants (membership of the subscribers group). The Kafka bootstrap servers and token scope come from the API
+(get_connection). The settings are read from the file (default subscriber.properties, else the one file in
+examples/subscribers/apps/, which `make registry` writes on dev) plus key=value arguments. --e2e runs the end-to-end
+checks instead. (= the Java example's App.)
 
 A person runs it as themselves only explicitly, with identity=user (their own CLI profile, or none for the ambient
 identity). From a Databricks notebook, notebook.py calls main(argv, rules) with its own rules; there the notebook's
-token is exchanged for one the API's App accepts (api.Exchanged), which covers the Kafka token too.
+token is exchanged for one the API's App accepts (api.Exchanged). Unity Catalog calls keep the notebook's own.
 """
 
 import os
@@ -48,6 +54,7 @@ POLL_SECONDS = 25
 HEALTH_CHECK_EVERY = 30
 _SP = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 IDENTITIES = ("service_principal", "user")  # the identity setting; the first is the default
+DESTINATION_SETTINGS = ("destination.topic", "destination.credential")
 
 
 def main(argv: list[str], rules: dict[str, str] | None = None):
@@ -56,29 +63,24 @@ def main(argv: list[str], rules: dict[str, str] | None = None):
     workspace = sign_in(cfg)
     client = api_client(workspace, cfg)
     where = "my_subscriptions.py" if rules is None else "your rules"
-
-    # 0. Where this app's notifications arrive and how to read them: the API knows, so the app configures neither.
-    try:
-        connection = api.call(get_connection, client)
-    except api.ApiError as e:
-        exit_with(6 if e.status in (403, 503) else 3,
-                  f"{e.code}: {e.message}" + (" (make registry onboards apps)" if e.status == 403 else ""))  # fmt: skip
     if "--e2e" in argv:
         import e2e
 
-        sys.exit(e2e.run(workspace, client, connection, cfg))
+        sys.exit(e2e.run(workspace, client, cfg))
     run_for = duration(argv)
 
-    # 1. Declare what the code says. Databricks compiles each rule in this call: ACCEPTED, or refused with its error.
+    # 1. Declare what the code says, with this app's destination (its topic and credential) the first time. Databricks
+    #    compiles each rule as this app in this call: ACCEPTED, or refused with its error.
+    wanted = my_subscriptions.all() if rules is None else rules
     try:
-        declared = api.call(declare, client, body=api.declared(my_subscriptions.all() if rules is None else rules))
+        declared = api.call(declare, client, body=api.declared(wanted, destination(cfg)))
     except api.ApiError as e:
-        if e.status == 403:
-            exit_with(6, f"{e.message} (make registry onboards apps)")
         if e.status != 422:
             exit_with(3, f"the Subscription API answered {e.status}: {e.message}")
         for r in e.refusals:
             print(f"refused     {r.name if isinstance(r.name, str) else '':<22} {r.code}: {first_line(r.message)}")
+        if any(r.code == "DESTINATION_REQUIRED" for r in e.refusals):
+            exit_with(2, f"this app has no destination yet: set {' and '.join(DESTINATION_SETTINGS)}")
         exit_with(2, f"{len(e.refusals)} subscription(s) refused; fix {where}")
     current = {}  # subscriptionId -> revision
     for s in declared.accepted:
@@ -110,10 +112,14 @@ def main(argv: list[str], rules: dict[str, str] | None = None):
     if status.state != StatusState.READY:
         exit_with(4, f"{status.state}: {problems} (are the subscription hub pipelines running? make demo dev)")
 
-    # 3. Consume this app's topic with the token the API issues for it (no Azure secret, no permission on a credential).
+    # 3. How to read this app's topic: the API knows (its registered destination, the Kafka bootstrap servers, the token
+    #    scope), so the app configures nothing else.
+    connection = connect(client)
+
+    # 4. Consume the topic with a token Unity Catalog issues from this app's own credential (no Azure secret here).
     from confluent_kafka import Consumer
 
-    tokens = topic_tokens(client)
+    tokens = topic_tokens(workspace, connection)
     group = cfg.get("consumer.group") or f"{cfg.get('databricks.profile') or 'subscriber'}-python"
     consumer = Consumer(eventhubs.consumer_config(connection.bootstrap_servers, group, tokens))
     consumer.subscribe([connection.topic])
@@ -129,14 +135,35 @@ def main(argv: list[str], rules: dict[str, str] | None = None):
     exit_with(0, f"ran for {run_for} s")
 
 
-def topic_tokens(client) -> eventhubs.Tokens:
-    """The API's tokens for this app's topic, with the first in hand before any Kafka client exists: a refusal is this
-    ERROR line (TOKEN_UNAVAILABLE names the GRANT the platform hasn't made), not a Kafka timeout that hides it."""
-    tokens = eventhubs.tokens_for(client)
+def destination(cfg: dict) -> dict[str, str] | None:
+    """The app's destination from its settings ({topic, credential}), or None to rely on the one the API has on file.
+    One without the other is a mistake, not a choice."""
+    topic, credential = ((cfg.get(k) or "").strip() for k in DESTINATION_SETTINGS)
+    if bool(topic) != bool(credential):
+        raise ValueError(f"set both {' and '.join(DESTINATION_SETTINGS)} (or neither, once the API has them)")
+    return {"topic": topic, "credential": credential} if topic else None
+
+
+def connect(client):
+    """GET /api/v1/connection: this app's registered destination and how to read it. 503 NOT_CONFIGURED is the
+    platform's (exit 6); anything else that isn't 200 is exit 3."""
+    try:
+        return api.call(get_connection, client)
+    except api.ApiError as e:
+        exit_with(6 if e.status == 503 and e.code == "NOT_CONFIGURED" else 3, f"{e.code}: {e.message}")
+
+
+def topic_tokens(workspace, connection) -> eventhubs.Tokens:
+    """Tokens for this app's topic from its own credential, with the first in hand before any Kafka client exists: a
+    refusal is this ERROR line (no ACCESS on the credential), not a Kafka timeout that hides it."""
+    if not connection.credential:
+        exit_with(6, f"the API has no destination for this app yet: declare with {' and '.join(DESTINATION_SETTINGS)}")
+    tokens = eventhubs.tokens_for(workspace, connection.credential, connection.token_scope)
     try:
         tokens.get()
-    except api.ApiError as e:
-        exit_with(6 if e.status in (403, 503) else 3, f"{e.code}: {e.message}")
+    except DatabricksError as e:
+        exit_with(6, f"Unity Catalog won't issue a token from {connection.credential}: {first_line(str(e))} (this "
+                     "identity needs ACCESS on its own service credential)")  # fmt: skip
     return tokens
 
 
@@ -303,7 +330,7 @@ def find_app(workspace, name: str):
     try:
         app = workspace.apps.get(name)
     except DatabricksError as e:
-        exit_with(6, f"can't find the Subscription API app {name}: {first_line(str(e))} (make registry grants CAN_USE)")
+        exit_with(6, f"can't find the Subscription API app {name}: {first_line(str(e))} (it needs CAN USE on the App)")
     if not app.url:
         exit_with(4, f"the Subscription API app {name} has no URL yet (not deployed?)")
     return app

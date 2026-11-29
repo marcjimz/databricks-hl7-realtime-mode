@@ -88,12 +88,8 @@ def test_environments_stay_out_of_git_and_the_example_doesnt():
 
 
 EXAMPLE = _yaml(BUNDLE / "target.example.yml")
-# The example target and the registry bootstrap still carry per-app onboarding; these pass once they don't.
-UNTIL_C = pytest.mark.xfail(strict=True, reason="until target.example.yml and infra/registry.py drop per-app "
-                            "onboarding (workstream C)")  # fmt: skip
 
 
-@UNTIL_C
 def test_the_example_sets_everything_a_deployer_sets():
     ((name, target),) = EXAMPLE["targets"].items()
     declared = _yaml(BUNDLE / "databricks.yml")["variables"]
@@ -109,7 +105,6 @@ def test_the_example_sets_everything_a_deployer_sets():
     assert re.fullmatch(r"https://adb-<workspace-id>\.<n>\.azuredatabricks\.net", target["workspace"]["host"])
 
 
-@UNTIL_C
 def test_the_example_holds_placeholders_only():
     text = (BUNDLE / "target.example.yml").read_text()
     assert not re.search(r"adb-\d+", text) and "@databricks.com" not in text and "@example.com" not in text, (
@@ -132,7 +127,6 @@ def _example_bundle(tmp_path: Path, host: str | None = None) -> Path:
     return bundle
 
 
-@UNTIL_C
 def test_the_example_resolves(registry, tmp_path):
     config = registry.Config.from_target("test", _example_bundle(tmp_path))
     assert config.target == "test" and config.catalog == "<catalog>" and config.hub_schema == "hl7_subscriptions"

@@ -4,6 +4,7 @@ import com.databricks.hl7.subscriber.api.client.ApiClient;
 import com.databricks.hl7.subscriber.api.client.ApiException;
 import com.databricks.hl7.subscriber.api.client.JSON;
 import com.databricks.hl7.subscriber.api.model.Declared;
+import com.databricks.hl7.subscriber.api.model.Destination;
 import com.databricks.hl7.subscriber.api.model.Error;
 import com.databricks.hl7.subscriber.api.model.Item;
 import com.databricks.hl7.subscriber.api.model.Refusal;
@@ -18,8 +19,8 @@ import java.util.function.Supplier;
 /**
  * The Subscription API is the platform's contract (docs/api/openapi.json). Maven generates its client from that file at
  * build time: {@link SubscriptionsApi}, with one method per operation (declare, getStatus, putSubscription, cancel,
- * validate), and api.model, with one class per request and response. This class only wires the client up: the API's
- * URL, the service principal's token on every call, and reading the error body of a refused call.
+ * validate, getConnection), and api.model, with one class per request and response. This class only wires the client
+ * up: the API's URL, the service principal's token on every call, and reading the error body of a refused call.
  */
 public final class Api {
     private Api() { }
@@ -40,6 +41,16 @@ public final class Api {
     public static Declared declared(Map<String, String> subscriptions) {
         var d = new Declared();
         subscriptions.forEach((name, sql) -> d.addSubscriptionsItem(new Item().name(name).sql(sql)));
+        return d;
+    }
+
+    /**
+     * The same, with the app's destination (its topic and the credential it reads it with) when it has one to
+     * declare: required the first time, optional (the same one) afterwards; null leaves it to the API's record.
+     */
+    public static Declared declared(Map<String, String> subscriptions, Destination destination) {
+        var d = declared(subscriptions);
+        if (destination != null) d.destination(destination);
         return d;
     }
 

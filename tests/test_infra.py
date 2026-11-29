@@ -107,6 +107,36 @@ def test_uc_gives_each_team_hub_a_credential_only_its_service_principal_may_use(
     assert '\\"add\\":[\\"ACCESS\\"]' in loop and '\\"principal\\":\\"$sp\\"' in loop
 
 
+def test_uc_gives_each_example_app_access_on_its_own_credential():
+    """Self-service: an app mints its own Event Hubs token from its own credential, so its service principal (and no
+    one else: not the Subscription API) holds ACCESS on it."""
+    loop = UC.split("output -json subscriber_apps")[1].split("output -json subscriber_hubs")[0]
+    assert 'name="sub_${app//-/_}_eventhubs"' in loop and 'credential "$name" SERVICE "$connector" "$principal"' in loop
+    assert '\\"add\\":[\\"ACCESS\\"]' in loop and '\\"principal\\":\\"$sp\\"' in loop, "to the app's SP"
+    assert "api" not in loop.lower().replace("api_", ""), "never to the API's identity"
+
+
+# The registry bootstrap (infra/registry.py) grants nothing per app and holds no per-app state.
+REGISTRY = (ROOT / "infra/registry.py").read_text()
+
+
+def test_registry_prints_the_admin_grants_and_runs_none_of_them():
+    """The group's SELECT and CAN USE, the entitlement, and the hub identity's ACCESS are an admin's, printed once as
+    copy-paste (SQL and CLI); the bootstrap itself never grants ACCESS on a credential or SELECT on a table."""
+    assert "def admin_grants(" in REGISTRY and "databricks grants update credential" in REGISTRY
+    assert "databricks permissions update warehouses" in REGISTRY and "databricks-sql-access" in REGISTRY.lower()
+    body = REGISTRY.split("def admin_grants(")[1].split("\ndef ")[0]
+    assert "sql(w," not in body and "statement_execution" not in body, "printed, never run"
+    assert "GRANT SELECT ON TABLE" not in REGISTRY.replace(body, ""), "SELECT is only ever printed"
+    assert "apps.update_permissions" not in REGISTRY and "AppPermissionLevel" not in REGISTRY, "the bundle grants the App"
+
+
+def test_registry_help_matches_what_make_registry_does():
+    make = (ROOT / "Makefile").read_text()
+    assert "make registry" in make and "onboard" not in make, "apps register themselves"
+    assert "admin GRANTs" in make
+
+
 # The live Power BI dashboard's Fabric capacity (infra/fabric): its own tenant and subscription, so nothing is fixed.
 FABRIC = ROOT / "infra/fabric"
 

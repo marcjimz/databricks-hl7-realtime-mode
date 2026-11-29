@@ -10,7 +10,6 @@ import ast
 import re
 from pathlib import Path
 
-import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -237,7 +236,6 @@ GRANTS_ACCESS = re.compile(r"GRANT\s+ACCESS\s+ON\s+SERVICE\s+CREDENTIAL|grant_cr
                            re.I)  # fmt: skip
 
 
-@pytest.mark.xfail(strict=True, reason="until infra/registry.py drops grant_credential for the App (workstream C)")
 def test_nothing_grants_the_api_access_to_any_service_credential():
     """Apps mint their own Event Hubs token from their own credential; the App holds ACCESS on none (it would otherwise
     issue tokens for topics the caller may not read). Terraform/uc.sh grant each app's credential to the app's own

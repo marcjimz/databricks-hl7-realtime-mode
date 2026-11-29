@@ -13,40 +13,39 @@ import java.io.PrintStream;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import org.junit.jupiter.api.Test;
 
 /** The same rules as tests/test_subscriber_examples.py for the Python example's e2e.py. */
 class E2ETest {
-    /** The ed-respiratory-monitoring template's columns (infra/azure/terraform.tfvars.example). */
-    static final List<String> TEMPLATE = List.of("patient_id", "visit_id", "msg_type", "patient_class",
-            "patient_point_of_care", "chief_complaint", "diagnosis_cd", "diagnosis_type", "observation_cd",
-            "observation_cd_system", "alt_observation_cd", "alt_observation_cd_system", "value", "value_num", "units",
-            "abnormal_flag", "order_cd", "diagnostic_service", "document_type", "document_text");
 
     private static <T> T parse(String json, Class<T> type) throws Exception {
         return JSON.getDefault().getMapper().readValue(json, type);
     }
 
     @Test
-    void theSourceNotGrantedIsOneOutsideTheAppsGrant() {
-        assertEquals("silver_encounters", E2E.ungrantedSource(List.of("silver_observations", "silver_diagnoses")));
-        assertEquals("silver_orders", E2E.ungrantedSource(List.of("silver_encounters", "silver_observations")));
-        assertNull(E2E.ungrantedSource(E2E.SOURCES), "granted every source: the check is skipped");
+    void theTableYouCantSelectIsTheFirstTheConnectionSaysSoAbout() {
+        var access = Map.of("silver_observations", "ok", "silver_orders", "INSUFFICIENT_PERMISSIONS",
+                "silver_documents", "TABLE_OR_VIEW_NOT_FOUND");
+        var denied = E2E.ungrantedSource(access);
+        assertEquals("silver_documents", denied.getKey(), "the first, by name");
+        assertEquals("TABLE_OR_VIEW_NOT_FOUND", denied.getValue(), "Databricks' class is the expectation");
+        assertNull(E2E.ungrantedSource(Map.of("silver_observations", "ok")), "every source compiles: the setting, or SKIP");
+        assertNull(E2E.ungrantedSource(null));
+        assertEquals(List.of("INSUFFICIENT_PERMISSIONS", "TABLE_OR_VIEW_NOT_FOUND"), E2E.DATABRICKS_DENIES);
     }
 
     @Test
-    void theRuleReadsOnlyWhatTheAppIsGranted() {
-        var rules = E2E.potassium(TEMPLATE);
-        assertTrue(rules.good().contains("alt_observation_cd = '2823-3'"), "by LOINC when the name isn't granted");
-        assertTrue(rules.changed().contains("units") && !rules.good().contains("units"));
-        assertTrue(E2E.potassium(List.of("observation_cd_desc")).good().contains("observation_cd_desc = 'Potassium'"));
-        assertTrue(E2E.potassium(null).good().contains("observation_cd_desc = 'Potassium'"), "an API without fields");
+    void theRuleIsTheSameAsThePythonExamples() {
+        var rules = E2E.potassium();
         assertEquals(new E2E.Rules(
-                "SELECT patient_id, value_num FROM silver_observations WHERE alt_observation_cd = '2823-3' "
+                "SELECT patient_id, value_num FROM silver_observations WHERE observation_cd_desc = 'Potassium' "
                         + "AND value_num >= 6.5",
-                "SELECT patient_id, value_num, units FROM silver_observations WHERE alt_observation_cd = '2823-3' "
-                        + "AND value_num >= 7.0"), rules, "the same SQL as the Python example");
+                "SELECT patient_id, value_num, units FROM silver_observations WHERE observation_cd_desc = 'Potassium' "
+                        + "AND value_num >= 7.0"), rules, "no variant per grant: the app reads the source as itself");
+        assertTrue(rules.changed().contains("units") && !rules.good().contains("units"));
+        assertEquals("another_catalog.another_schema.silver_observations", E2E.OTHER_CATALOG);
     }
 
     @Test
@@ -81,10 +80,10 @@ class E2ETest {
         PrintStream was = System.out;
         System.setOut(new PrintStream(out, true));
         try {
-            var t = new E2E(null, null, null, new Properties());
+            var t = new E2E(null, null, new Properties());
             t.record("Sign in", "profile x", "a service principal", "sp", true);
-            t.skip("Source not granted", "a source this app isn't granted", "TABLE_OR_VIEW_NOT_FOUND",
-                    "this app is granted every source");
+            t.skip("Another app's topic", "another app's topic as this app's destination", "refused (DESTINATION_TAKEN)",
+                    "set e2e.taken_topic");
             t.print();
             assertTrue(t.ok());
             t.record("Cancel", "-", "CANCELLED", "PENDING", false);
@@ -93,8 +92,8 @@ class E2ETest {
             System.setOut(was);
         }
         String printed = out.toString();
-        assertTrue(printed.contains("| 2 | Source not granted | a source this app isn't granted | TABLE_OR_VIEW_NOT_FOUND "
-                + "| this app is granted every source | SKIP |"), printed);
+        assertTrue(printed.contains("| 2 | Another app's topic | another app's topic as this app's destination | refused "
+                + "(DESTINATION_TAKEN) | set e2e.taken_topic | SKIP |"), printed);
         assertTrue(printed.contains("2 checks, 0 failed, 1 skipped"), printed);
     }
 
@@ -104,11 +103,11 @@ class E2ETest {
         PrintStream was = System.out;
         System.setOut(new PrintStream(out, true));
         try {
-            var t = new E2E(null, null, null, new Properties());
+            var t = new E2E(null, null, new Properties());
             assertFalse(t.signedIn("someone@example.com"), "the run stops: the checks are a service principal's");
             t.print();
             assertFalse(t.ok());
-            assertTrue(new E2E(null, null, null, new Properties()).signedIn("00000000-0000-4000-8000-000000000001"));
+            assertTrue(new E2E(null, null, new Properties()).signedIn("00000000-0000-4000-8000-000000000001"));
         } finally {
             System.setOut(was);
         }
