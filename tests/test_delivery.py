@@ -302,9 +302,9 @@ def test_a_batch_racing_the_drainer_closing_the_circuit_loses_nothing(lane, monk
     d.state["b"] = "DRAINING"  # B's notifications in this batch are held back, to be parked behind the backlog
     real = d._send
 
-    def send_while_the_drainer_closes(msgs, wait):  # pending empties and the drainer closes B meanwhile
+    def send_while_the_drainer_closes(msgs, wait, idle=False):  # pending empties and the drainer closes B meanwhile
         d.state["b"] = "CLOSED"
-        return real(msgs, wait)
+        return real(msgs, wait, idle=idle)
 
     monkeypatch.setattr(d, "_send", send_while_the_drainer_closes)
     d.publish(msgs("a", "hub-a", 1) + msgs("b", "hub-b", 2))
@@ -438,13 +438,13 @@ def test_a_late_ack_during_the_drainers_settle_on_the_draining_path_is_not_repla
     backlog = msgs("a", "hub-a", 33, start=100)  # ~3.3 s of replay at one row per 0.1 s: spans the batch's parking
     real, once = d._send, []
 
-    def send_while_the_other_flow_drains_a(live, wait):  # the batch's own send (replays use _send too)
+    def send_while_the_other_flow_drains_a(live, wait, idle=False):  # the batch's own send (replays use _send too)
         if not once:
             once.append(1)
             FakeStore.park(s, backlog)  # the first flow's batch opened A and parked these; its drainer replays them
             d.state["a"] = "DRAINING"
             d._drain("a")
-        return real(live, wait)
+        return real(live, wait, idle=idle)
 
     monkeypatch.setattr(d, "_send", send_while_the_other_flow_drains_a)
     assert d.publish(msgs("a", "hub-a", 1) + msgs("b", "hub-b", 1)) == {"delivered": 0, "parked": 2}
@@ -475,3 +475,39 @@ def test_producer_config_adds_acks_all_and_the_5s_guard_to_the_event_hubs_settin
 def test_an_unknown_mode_is_refused(lane):
     with pytest.raises(ValueError):
         delivery.Delivery(lambda app: None, FakeStore(), None, "drop", lane)
+
+
+def test_a_busy_app_acking_steadily_is_not_parked(lane, monkeypatch):
+    """A catch-up batch (thousands of notifications after a stall) takes an app longer than PARK_S to ack in full; as
+    long as acks keep arriving it isn't a stuck destination. Dev 2026-11-29: a flat 2 s parked twenty healthy apps."""
+    monkeypatch.undo()
+    p, s = FakeProducer(), FakeStore()
+    d = park(lambda app: p, s, lane)
+    batch = msgs("a", "hub-a", 8)
+    for i, m in enumerate(batch):
+        p.late[m.value] = 0.5 * (i + 1)  # one ack every half second, the last at 4 s: progress, never a 2 s silence
+    t = time.monotonic()
+    stats = d.publish(batch)
+    elapsed = time.monotonic() - t
+    assert stats == {"delivered": 8, "parked": 0} and 3.8 <= elapsed < delivery.PARK_MAX_S
+    assert d.state.get("a", "CLOSED") == "CLOSED" and not s.t.pending
+
+
+def test_a_trickling_app_holds_a_batch_at_most_park_max_s(lane, monkeypatch):
+    """Progress that never ends (an ack every 1.5 s for a long time) can't hold every other app forever: PARK_MAX_S."""
+    monkeypatch.undo()  # PARK_MAX_S and SETTLE_S as deployed: the settle is what lets A's in-flight acks land first
+    for name, value in (("PROBE_S", 0.1), ("DRAIN_MIN_S", 0.0)):
+        monkeypatch.setattr(delivery, name, value)
+    p, s = FakeProducer(), FakeStore()
+    d = park(lambda app: p, s, lane)
+    batch = msgs("a", "hub-a", 12) + msgs("b", "hub-b", 2)
+    for i, m in enumerate(batch[:12]):
+        p.late[m.value] = 1.5 * (i + 1)  # acks at 1.5, 3, ..., 18 s
+    t = time.monotonic()
+    stats = d.publish(batch)
+    elapsed = time.monotonic() - t
+    assert delivery.PARK_MAX_S <= elapsed < delivery.PARK_MAX_S + 0.6, elapsed
+    assert stats["delivered"] >= 2 + 6 and stats["parked"] == 14 - stats["delivered"]  # B at once, A's first six acks
+    assert d.state.get("b", "CLOSED") == "CLOSED"
+    assert wait_for(lambda: not s.t.pending and d.state["a"] == "CLOSED", 40)
+    assert sorted(v for _, v in p.delivered if v.startswith("a")) == sorted(f"a-{i}" for i in range(12)), "once each"

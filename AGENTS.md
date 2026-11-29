@@ -349,16 +349,22 @@ docs/                 integration.md + api/openapi.json (the contract), examples
     or a restart before the commit) decides from its binding, with the revisions as they ran (`revisions`: the registry
     rewrites a revision's SQL in place), not the latest rules (two-app benchmark: 20 of 20 retries matched, though rules had changed).
   - **Deliver per app** (`hl7rt.delivery`): a producer per app, warmed when the app first has a placed rule. A batch
-    waits **`PARK_S` (2 s) for any app and no longer**: what hasn't acked by then is parked in `pending` while still in
-    flight and drained in order, under an advisory lock per app, once the destination answers; a late ack removes the
-    parked copy, and one that lands while the batch is still parking is delivered, not parked. Late acks and the drainer
-    are serialized on the app lock (`acks.then` before parking, `_flush_late` and the close decision under the lock), so
-    an in-flight message is never replayed: `tests/test_delivery.py` proves it at the deployed constants with a
-    never-acking app and the DRAINING-path race. Before 2026-11-29 the wait was 3 × the app's ack p99 (2–10 s), and one
-    stuck destination held every app's batch for up to 10 s. An app whose acks exceed ~0.7 s p99 is now parked and
-    opened (drainer latency for it alone). A delivery callback never touches the database (the two-app benchmark: it
-    killed the drainer). Block mode (`on_failure: block`, one app per hub) waits in the batch and never raises: SDP fails
-    the update after more than 2 flow failures.
+    waits for an app **only while it makes progress**: `PARK_S` (2 s) without an ack from it parks what's left, so a
+    stuck destination adds at most 2 s to anyone's batch; `PARK_MAX_S` (10 s) is the most a busy one can hold it. Parked
+    rows are drained in order, under an advisory lock per app, once the destination answers; a late ack removes the
+    parked copy, and one that lands while the batch is still parking is delivered, not parked. Late acks and the
+    drainer are serialized on the app lock (`acks.then` before parking, `_flush_late` and the close decision under
+    the lock), and the drainer settles (`SETTLE_S` 15 s > message.timeout) before a replay, so an in-flight message is
+    never replayed: `tests/test_delivery.py` proves it at the deployed constants (a never-acking app, a busy app, a
+    trickling app, the DRAINING-path race). History (dev, 2026-11-29): a wait of 3 × the app's ack p99 (2–10 s) let one
+    stuck destination hold every batch 10 s; a flat 2 s then parked twenty healthy apps on the catch-up batch after a
+    stall. A delivery callback never touches the database (the two-app benchmark: it killed the drainer). Block mode
+    (`on_failure: block`, one app per hub) waits in the batch and never raises: SDP fails the update after more than 2
+    flow failures.
+  - **A rule that fails on data must be found fast.** When a batch's read raises, the rules placed since the last good
+    read are tried first, one job each (a batch fails when a rule arrives far more often than when data changes), then
+    one job confirms the rest; only then bisection (`subscriptions.failing`). One job per expression rule held a batch
+    39 s with 160 rules, bisection alone 13.5 s, and the backlog of either parked healthy apps (dev, 2026-11-29).
   - **Serverless doesn't allow `persist`/`cache` or Spark codegen settings.** Restructure the plan instead.
   - **A running continuous pipeline doesn't pick up changed source files on deploy** unless its definition changed.
     Restart it (stop + start-update; it resumes from its checkpoint).

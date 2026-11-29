@@ -10,8 +10,10 @@ Two modes, per hub pipeline (hl7.subscriptions.on_failure):
   its offsets aren't committed: the pipeline's checkpoint holds what's undelivered. It never raises (store errors
   included): SDP restarts a failed flow at most twice before it fails the update.
 
-A batch waits PARK_S for any app and no longer: that is the most one stuck destination can add to every other app's
-delivery. What hasn't acked by then is parked while still in flight; a late ack removes the parked copy (the drainer
+A batch waits for an app only while it makes progress: PARK_S without an ack from it parks what's left, so a stuck
+destination adds at most PARK_S to anyone's batch; PARK_MAX_S is the most a busy one can hold it (a catch-up burst
+after a stall parked twenty healthy apps at a flat 2 s, dev 2026-11-29). What hasn't acked by then is parked while
+still in flight; a late ack removes the parked copy (the drainer
 flushes them before each replay: a delivery callback runs inside any poll, so it never does I/O), and one that arrives
 while the batch is still parking is delivered, not parked. The engine warms each app's producer when its first rule is
 placed, so a cold start (token, metadata, connection: over 2 s in the 50-app benchmark) isn't paid inside a batch.
@@ -31,7 +33,8 @@ from typing import Protocol
 
 from hl7rt import eventhubs
 
-PARK_S = 2.0  # how long a batch waits for any app's acks before parking what hasn't arrived
+PARK_S = 2.0  # a batch gives up on an app that hasn't acked anything for this long (its unacked messages are parked)
+PARK_MAX_S = 10.0  # the most a batch waits for any app, however steadily it acks (a catch-up burst): the rest is parked
 PROBE_S = 5.0  # an OPEN app's drainer tries one parked notification this often
 DRAIN_CHUNK, DRAIN_MIN_S = 500, 0.5  # ~1,000 notifications/s into a recovering destination
 BACKOFF_MAX_S = 5.0  # block mode's retry backoff
@@ -103,9 +106,10 @@ class _Acks:
     (ok) and goes to the handler set with then(): a message parked while in flight that was delivered after all."""
 
     def __init__(self, apps: list[str]):
-        n = len(apps)
+        n, now = len(apps), time.monotonic()
         self.apps, self.ok, self.err = apps, [False] * n, [None] * n
         self.left = collections.Counter(apps)  # app -> messages not reported yet
+        self.progress = {a: now for a in apps}  # app -> when its last report arrived (the send, to begin with)
         self.lock, self.closed, self.late, self.on_late = threading.Lock(), False, [], None
 
     def cb(self, i):
@@ -113,6 +117,7 @@ class _Acks:
             with self.lock:
                 self.ok[i], self.err[i] = err is None, (str(err) if err else None)
                 self.left[self.apps[i]] -= 1
+                self.progress[self.apps[i]] = time.monotonic()
                 if not self.closed:
                     return
                 if self.on_late is None:
@@ -126,6 +131,11 @@ class _Acks:
     def waiting(self) -> list[str]:
         with self.lock:
             return [a for a, n in self.left.items() if n > 0]
+
+    def stalled(self, app: str, idle: float) -> bool:
+        """No report from the app for `idle` seconds."""
+        with self.lock:
+            return time.monotonic() - self.progress[app] >= idle
 
     def delivered(self) -> list[bool]:
         """Each message's report so far, late ones included."""
@@ -178,10 +188,12 @@ class Delivery:
             except Exception:  # noqa: BLE001 - a record of the change, not the circuit: never fail a batch for it
                 self.errors += 1
 
-    def _send(self, msgs: list[Msg], wait: float) -> _Acks:
-        """Produce msgs and wait up to `wait` seconds, from now, for their reports. A producer that can't be built or a
-        produce that's refused (a deleted topic: _UNKNOWN_TOPIC) is a failed report."""
-        deadline = time.monotonic() + wait
+    def _send(self, msgs: list[Msg], wait: float, idle: bool = False) -> _Acks:
+        """Produce msgs and wait for their reports: up to `wait` seconds from now, or with `idle`, for each app while
+        it keeps acking (`wait` seconds without a report gives up on it) and PARK_MAX_S at most. A producer that can't
+        be built or a produce that's refused (a deleted topic: _UNKNOWN_TOPIC) is a failed report."""
+        start = time.monotonic()
+        deadline = start + (PARK_MAX_S if idle else wait)
         acks, producers = _Acks([m.app for m in msgs]), {}
         for i, m in enumerate(msgs):
             if m.app not in producers:
@@ -203,8 +215,10 @@ class Delivery:
                     acks.cb(i)(e, None)
                     break
         while time.monotonic() < deadline:
-            # the producers of the apps that haven't reported yet (one producer may serve several apps)
-            polling = {id(producers[a]): producers[a] for a in acks.waiting()}
+            # the producers of the apps that haven't reported yet (one producer may serve several apps); with idle, an
+            # app that stopped acking `wait` seconds ago is given up on, while a busy one keeps the batch, to the cap
+            live = [a for a in acks.waiting() if not (idle and acks.stalled(a, wait))]
+            polling = {id(producers[a]): producers[a] for a in live}
             if not polling:
                 break
             for p in polling.values():
@@ -251,7 +265,7 @@ class Delivery:
         apps = sorted({m.app for m in msgs})
         live = [m for m in msgs if self.state.get(m.app, "CLOSED") == "CLOSED"]
         index = {id(m): i for i, m in enumerate(live)}
-        acks = self._send(live, PARK_S) if live else _Acks([])
+        acks = self._send(live, PARK_S, idle=True) if live else _Acks([])
         failing = {m.app for m, ok in zip(live, acks.ok, strict=True) if not ok}
         if failing:  # still in flight when parked: a late success removes its parked copy (the drainer does). Set
             # before anything is parked, so no report can fall between the drainer's flush and its replay.

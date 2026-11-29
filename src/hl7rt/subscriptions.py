@@ -272,11 +272,13 @@ def notifications(records: DataFrame, source: str, rules: "list[Rule] | Compiled
     return _envelope(matched, source)
 
 
-def failing(records: DataFrame, rules: list[Rule]) -> dict[str, str]:
+def failing(records: DataFrame, rules: list[Rule], suspects: list[Rule] = ()) -> dict[str, str]:
     """After a batch failed: which rules fail on this batch's records, with Spark's error (subscription id -> message).
-    One Spark job evaluates a set of rules at once (a count per condition); a set that raises is split in two until the
-    culprit stands alone: about 2 log2(N) jobs per failing rule, where one job per rule took a batch 39 s with 160
-    expression rules and held every app's deliveries behind it (dev, 2026-11-29). Only called when a batch failed."""
+    The `suspects` (the rules placed since the last good batch: a batch fails when a rule arrives, far more often than
+    when the data changes) are tried first, one job each; if one of them is it, one more job confirms the rest. Else a
+    set of rules is evaluated in one job (a count per condition) and split in two while it raises, until the culprit
+    stands alone: about 2 log2(N) jobs. One job per rule took a batch 39 s with 160 expression rules and held every
+    app's deliveries behind it; bisection alone 13.5 s (dev, 2026-11-29). Only called when a batch failed."""
     errors: dict[str, str] = {}
 
     def probe(subset: list[Rule]):
@@ -289,6 +291,17 @@ def failing(records: DataFrame, rules: list[Rule]) -> dict[str, str]:
                 probe(subset[: len(subset) // 2])
                 probe(subset[len(subset) // 2 :])
 
-    if rules:
-        probe(list(rules))
+    for r in suspects:
+        probe([r])
+    rest = [r for r in rules if r.subscription_id not in errors]
+    if rest and (not errors or _raises(records, rest)):
+        probe(rest if errors else list(rules))
     return errors
+
+
+def _raises(records: DataFrame, rules: list[Rule]) -> bool:
+    try:
+        records.select(*[F.count(F.when(_condition(r), 1)).alias(f"c{i}") for i, r in enumerate(rules)]).collect()
+        return False
+    except Exception:  # noqa: BLE001 - that's the question
+        return True

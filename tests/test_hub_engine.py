@@ -177,12 +177,16 @@ def test_a_retried_batch_decides_from_its_binding_after_the_rules_changed(pg, hu
         subscribe(pg, role, name, where, fields)
 
 
-def test_a_rule_that_fails_on_the_data_is_failed_alone(pg, hubs, batch):
+def test_a_rule_that_fails_on_the_data_is_failed_alone(pg, hubs, batch, monkeypatch):
     for role, name, where, fields in MIXED:
         subscribe(pg, role, name, where, fields)
     bad = subscribe(pg, "app_a", "eng-bad", "observation_cd_desc > 1", ("patient_id",))  # 'Hemoglobin' isn't a number
     hub = hubs(pg)
+    suspected, failing = [], subscriptions.failing
+    monkeypatch.setattr(subscriptions, "failing", lambda records, rules, suspects=(): suspected.extend(
+        r.subscription_id for r in suspects) or failing(records, rules, suspects))  # fmt: skip
     produced, _ = hub.process(batch, 1, query="q-fail")
+    assert bad in suspected, "every rule placed since the last good read is a suspect, the bad one among them"
     (state, error), = owner_query(pg, "SELECT state, error FROM subscription_registry.status "
                                       "WHERE subscription_id = CAST(:s AS uuid)", s=bad)  # fmt: skip
     assert state == "FAILED" and "CAST" in error.upper()

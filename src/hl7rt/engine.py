@@ -136,6 +136,7 @@ class Engine:
         self._warmed: set[str] = set()
         self._where: dict[str, str] = {}  # subscription id -> the source it's placed in
         self._failed: dict[str, int] = {}  # subscription id -> its revision that failed on data (until a new one)
+        self._fresh: dict[str, set[str]] = {}  # source -> rules placed since its last good read: the first suspects
         self._last_refresh = self._last_lock = self._last_prune = 0.0
         self._compile_ms = 0
         self.closed = False
@@ -228,6 +229,7 @@ class Engine:
                 continue
             self.sets[rule.source].place(good[0], row.owner)
             self._where[sid] = rule.source
+            self._fresh.setdefault(rule.source, set()).add(sid)
             placed.append((good[0], row.owner))
         self.registry.capture(placed)
         self.registry.report([(r.subscription_id, r.revision) for r, _ in placed], "PLACED")
@@ -252,11 +254,18 @@ class Engine:
     # -- a batch -------------------------------------------------------------------------------------------------------
     def _read(self, batch, source, fields, expressions, report=True):
         try:
-            return read(batch, source, fields, [r for r, _ in expressions], self.chunk), expressions
+            rows = read(batch, source, fields, [r for r, _ in expressions], self.chunk)
+            self._fresh.pop(source, None)
+            return rows, expressions
         except Exception:
             if not expressions:
                 raise
-            errors = subscriptions.failing(subscriptions.events(batch, source), [r for r, _ in expressions])
+            fresh = self._fresh.get(source, set())
+            errors = subscriptions.failing(
+                subscriptions.events(batch, source),
+                [r for r, _ in expressions],
+                suspects=[r for r, _ in expressions if r.subscription_id in fresh],
+            )
             if not errors:
                 raise
             if report:

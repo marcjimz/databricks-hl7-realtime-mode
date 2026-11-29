@@ -201,18 +201,36 @@ def test_a_rule_that_fails_at_runtime_is_found_alone(spark, observations):
 def test_a_failing_rule_among_many_is_found_in_a_few_jobs_not_one_per_rule(spark, observations, monkeypatch):
     """160 expression rules once cost a batch 39 s of culprit search, one Spark job per rule, with every app's
     deliveries waiting behind it (dev, 2026-11-29). Bisection: about 2 log2(N) jobs."""
-    from pyspark.sql import DataFrame
-
     spark.conf.set("spark.sql.ansi.enabled", "true")
     rules = [rule(f"SELECT patient_id FROM silver_observations WHERE value_num > {i}", sid=f"ok{i}") for i in range(63)]
     rules.insert(41, rule("SELECT patient_id FROM silver_observations WHERE units > 1", sid="bad"))
-    jobs, collect = [], DataFrame.collect
-    monkeypatch.setattr(DataFrame, "collect", lambda self: jobs.append(1) or collect(self))
     records = subscriptions.events(observations, "silver_observations")
+    cls, jobs = type(records), []
+    collect = cls.collect
+    monkeypatch.setattr(cls, "collect", lambda self: jobs.append(1) or collect(self))
 
     errors = subscriptions.failing(records, rules)
     assert list(errors) == ["bad"] and "CAST" in errors["bad"].upper()
     assert len(jobs) <= 1 + 2 * 6, f"{len(jobs)} jobs for 64 rules"
+
+
+def test_the_rules_placed_since_the_last_good_batch_are_suspected_first(spark, observations, monkeypatch):
+    """A batch fails when a rule arrives far more often than when the data changes: the fresh rule is tried alone, then
+    one job confirms the rest. Two jobs, not a bisection."""
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    rules = [rule(f"SELECT patient_id FROM silver_observations WHERE value_num > {i}", sid=f"ok{i}") for i in range(63)]
+    bad = rule("SELECT patient_id FROM silver_observations WHERE units > 1", sid="bad")
+    rules.insert(17, bad)
+    records = subscriptions.events(observations, "silver_observations")
+    cls, jobs = type(records), []
+    collect = cls.collect
+    monkeypatch.setattr(cls, "collect", lambda self: jobs.append(1) or collect(self))
+
+    errors = subscriptions.failing(records, rules, suspects=[bad])
+    assert list(errors) == ["bad"] and len(jobs) == 2, f"{len(jobs)} jobs"
+    jobs.clear()
+    assert subscriptions.failing(records, rules, suspects=[rules[0]]) == errors, "an innocent suspect: bisection"
+    assert len(jobs) <= 2 + 2 * 6
 
 
 def test_no_rules_means_no_output(observations):
