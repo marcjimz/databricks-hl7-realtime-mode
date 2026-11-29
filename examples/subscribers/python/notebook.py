@@ -8,8 +8,8 @@
 # MAGIC
 # MAGIC **Before you run it**
 # MAGIC - The platform team has onboarded you as a subscriber app, with your email as its principal.
-# MAGIC - You have **CAN USE** on the Subscription API's Databricks App (the `api_app` widget).
-# MAGIC - You have **ACCESS** on your app's Unity Catalog service credential (it issues your Event Hubs token).
+# MAGIC - You have **CAN USE** on the Subscription API's Databricks App (the `api_app` widget). That's the only
+# MAGIC   permission you need: the API issues your Event Hubs token too.
 # MAGIC - Serverless compute with **Environment version 4** (Python 3.12), set in the notebook's Environment panel. The
 # MAGIC   API client needs Python 3.11 or later; environment version 1 is Python 3.10.
 # MAGIC - PyPI is reachable: the cells below install the example's packages, then generate its API client from

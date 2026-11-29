@@ -10,14 +10,15 @@ one. 4: the hub didn't confirm in time or isn't processing. 5: not signed in as 
 service principal unless identity=user). 6: this identity isn't an onboarded subscriber app.
 
 Settings: only databricks.profile (the service principal's Databricks CLI profile) and api.app (the Subscription API's
-Databricks App name; its URL is looked up, so a rebuilt workspace needs no change; api.url overrides it). Its topic,
-Kafka bootstrap servers, and Unity Catalog credential come from the API (get_connection). They're read from the file
+Databricks App name; its URL is looked up, so a rebuilt workspace needs no change; api.url overrides it). Its topic
+and Kafka bootstrap servers come from the API (get_connection), and so does its Kafka token (get_topic_token): it needs
+CAN USE on the API's App and no permission on any Unity Catalog credential. The settings are read from the file
 (default subscriber.properties, else the one file in examples/subscribers/apps/, which `make registry` writes) plus
 key=value arguments. --e2e runs the end-to-end checks instead. (= the Java example's App.)
 
 A person runs it as themselves only explicitly, with identity=user (their own CLI profile, or none for the ambient
 identity). From a Databricks notebook, notebook.py calls main(argv, rules) with its own rules; there the notebook's
-token is exchanged for one the API's App accepts (api.Exchanged).
+token is exchanged for one the API's App accepts (api.Exchanged), which covers the Kafka token too.
 """
 
 import os
@@ -109,10 +110,10 @@ def main(argv: list[str], rules: dict[str, str] | None = None):
     if status.state != StatusState.READY:
         exit_with(4, f"{status.state}: {problems} (are the subscription hub pipelines running? make demo dev)")
 
-    # 3. Consume this app's topic with a token Unity Catalog issues from its service credential (no Azure secret here).
+    # 3. Consume this app's topic with the token the API issues for it (no Azure secret, no permission on a credential).
     from confluent_kafka import Consumer
 
-    tokens = eventhubs.tokens_for(workspace, connection.credential, connection.token_scope)
+    tokens = topic_tokens(client)
     group = cfg.get("consumer.group") or f"{cfg.get('databricks.profile') or 'subscriber'}-python"
     consumer = Consumer(eventhubs.consumer_config(connection.bootstrap_servers, group, tokens))
     consumer.subscribe([connection.topic])
@@ -126,6 +127,17 @@ def main(argv: list[str], rules: dict[str, str] | None = None):
         exit_with(0, "stopped")
     consumer.close()
     exit_with(0, f"ran for {run_for} s")
+
+
+def topic_tokens(client) -> eventhubs.Tokens:
+    """The API's tokens for this app's topic, with the first in hand before any Kafka client exists: a refusal is this
+    ERROR line (TOKEN_UNAVAILABLE names the GRANT the platform hasn't made), not a Kafka timeout that hides it."""
+    tokens = eventhubs.tokens_for(client)
+    try:
+        tokens.get()
+    except api.ApiError as e:
+        exit_with(6 if e.status in (403, 503) else 3, f"{e.code}: {e.message}")
+    return tokens
 
 
 def health_check(client):

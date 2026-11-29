@@ -8,8 +8,8 @@ then consumes its own Event Hub, signing in as its Databricks service principal 
 
 **The API client is generated from the contract.** `build.py` runs openapi-python-client on
 [`docs/api/openapi.json`](../../../docs/api/openapi.json) whenever the client is missing or the contract is newer. That
-produces `hl7_subscriptions_client.api` (one function per operation: `get_connection`, `declare`, `get_status`,
-`put_subscription`, `cancel`, `validate`) and `.models` (one class per request, response, and the `Notification`
+produces `hl7_subscriptions_client.api` (one function per operation: `get_connection`, `get_topic_token`, `declare`,
+`get_status`, `put_subscription`, `cancel`, `validate`) and `.models` (one class per request, response, and the `Notification`
 message) in `generated/` (gitignored). The app's code uses only those, so it can't drift from the API.
 `make python-client` regenerates it on demand.
 
@@ -22,10 +22,12 @@ The app configures **two things**, the same as the Java example:
 | 1 | **A Databricks service principal** (the app's identity): host, client ID, OAuth secret | Profile `[<app>]` in `~/.databrickscfg` (`databricks.profile`) | The app's team creates it. The secret stays in the profile, never in a settings file. |
 | 2 | **The Subscription API's app name** (the app looks up its URL) | `api.app` (or `api.url`) | `make registry` |
 
-Everything else comes from the API (`get_connection`): its topic, the Kafka bootstrap servers, its Unity Catalog
-credential for Event Hubs, the token scope, the hub that runs its rules (`hub`), and what it may read (`sources`,
-`fields`). `make registry` writes both settings to `examples/subscribers/apps/<app>.properties`, shared with the Java
-example. You also need `uv sync` (it installs confluent-kafka and openapi-python-client).
+Everything else comes from the API. `get_connection` gives its topic, the Kafka bootstrap servers, the hub that runs
+its rules (`hub`), and what it may read (`sources`, `fields`). `get_topic_token` gives its Kafka token, which the API
+issues from the app's Unity Catalog credential and the app asks for again before `expiresAt`. So the only permission the
+app needs is **CAN USE** on the Subscription API's App: none on any credential. `make registry` writes both settings to
+`examples/subscribers/apps/<app>.properties`, shared with the Java example. You also need `uv sync` (it installs
+confluent-kafka and openapi-python-client).
 
 ## Which hub runs your rules
 
@@ -81,8 +83,8 @@ uv run python examples/subscribers/python/subscriber.py identity=user databricks
 Its first cells check for Python 3.11 or later (pick Environment version 4) and install the example's packages at the
 versions in `uv.lock`. It then declares its own `RULES` (`subscriber.main(argv, rules=...)`) and listens for `seconds`;
 its last cell cancels them. A notebook's token can't call a Databricks App, so there the app exchanges it for one whose
-audience is the API's App (`api.Exchanged`). That's why the notebook names the App (`api.app`), not only its URL. Its
-first cell lists what you need.
+audience is the API's App (`api.Exchanged`); that one token covers every call, the Kafka token's included. That's why
+the notebook names the App (`api.app`), not only its URL. Its first cell lists what you need.
 
 | File | Role (the Java example's class) |
 |---|---|
@@ -90,7 +92,7 @@ first cell lists what you need.
 | `my_subscriptions.py` | Name → Databricks SQL: the file you edit (`MySubscriptions`) |
 | `api.py` | Wires the generated client: URL, the SP's token per call, refusals (`api/Api`) |
 | `notifications.py` | The delivery contract: dedupe, current revisions, catch-up (`notifications/Listener`) |
-| `eventhubs.py` | Unity Catalog token, OAUTHBEARER, Event Hubs client settings (`platform/EventHubs`) |
+| `eventhubs.py` | The API-issued topic token, OAUTHBEARER, Event Hubs client settings (`platform/EventHubs`) |
 | `e2e.py` | The 26 live checks (`e2e/E2E`) |
 | `build.py` | Generates the client from the contract with openapi-python-client (the Java build's openapi-generator step, for Python) |
 | `monitor.py` | Dynamic patient monitoring: follows ED registrations and edits the patient rules per census change (no Java version) |

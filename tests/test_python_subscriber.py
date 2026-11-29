@@ -5,6 +5,7 @@ import io
 import json
 import re
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -212,8 +213,73 @@ def test_the_hub_envelope_parses_into_the_contract_model():
         notifications.parse('{"payload": {}}')
 
 
-# --- Event Hubs: a Unity Catalog token, Microsoft's client settings, no keys ----------------------------------------
+# --- Event Hubs: the API's token, Microsoft's client settings, no keys ----------------------------------------------
 AZURE_IDLE_MS = 240_000
+
+
+@pytest.fixture
+def minted(monkeypatch):
+    """What the API mints from Unity Catalog (as its own service principal): (credential, scope) per mint. Each token
+    is `token-<n>-of-<credential>`; set `expiries` to choose when each expires (default: in an hour)."""
+    monkeypatch.setattr(server, "_TOKENS", {})
+    calls, expiries = [], []
+
+    def mint(credential, scope):
+        calls.append((credential, scope))
+        return f"token-{len(calls)}-of-{credential}", expiries.pop(0) if expiries else time.time() + 3600
+
+    monkeypatch.setattr(server, "mint_from_credential", mint)
+    return SimpleNamespace(calls=calls, expiries=expiries)
+
+
+def test_the_app_reads_its_topic_with_the_token_the_api_issues(client, minted):
+    """No permission on any credential: the generated client asks the API (getTopicToken), which issues the app's own
+    credential's token for its topic's namespace."""
+    token, expires = eventhubs.tokens_for(client("sp-a")).get()
+    assert token == "token-1-of-sub_app_a_eventhubs"
+    assert time.time() + 3500 < expires <= time.time() + 3600, "expiresAt, as epoch seconds for Kafka"
+    assert minted.calls == [("sub_app_a_eventhubs", "https://ns1.servicebus.windows.net/.default")]
+    assert eventhubs.tokens_for(client("sp-b")).get()[0] == "token-2-of-sub_app_b_eventhubs", "each app its own"
+
+
+def test_the_topic_token_is_asked_for_again_before_it_expires(client, minted):
+    tokens = eventhubs.tokens_for(client("sp-a"))
+    minted.expiries.extend([time.time() + 200, time.time() + 3600])  # the first is inside the refresh margin
+    assert tokens.get()[0] == "token-1-of-sub_app_a_eventhubs"
+    assert tokens.get()[0] == "token-2-of-sub_app_a_eventhubs", "replaced before it expires"
+    assert tokens.get()[0] == "token-2-of-sub_app_a_eventhubs", "fresh: kept"
+    assert len(minted.calls) == 2
+
+
+def test_a_token_the_api_cant_issue_is_refused_with_the_grant_it_needs(client, minted, monkeypatch, capsys):
+    def refuse(credential, scope):
+        raise RuntimeError("PERMISSION_DENIED: User does not have ACCESS on Credential")
+
+    monkeypatch.setattr(server, "mint_from_credential", refuse)
+    with pytest.raises(api.ApiError) as e:
+        eventhubs.tokens_for(client("sp-a")).get()
+    assert (e.value.status, e.value.code) == (503, "TOKEN_UNAVAILABLE")
+    assert "GRANT ACCESS ON SERVICE CREDENTIAL `sub_app_a_eventhubs`" in e.value.message
+
+    with pytest.raises(SystemExit) as stopped:
+        subscriber.topic_tokens(client("sp-a"))  # before any Kafka client: its own error would hide the reason
+    assert stopped.value.code == 6
+    out = capsys.readouterr().out
+    assert out.startswith("ERROR       TOKEN_UNAVAILABLE: the Subscription API can't issue")
+    assert "GRANT ACCESS ON SERVICE CREDENTIAL `sub_app_a_eventhubs`" in out
+
+    cb = eventhubs.consumer_config("ns1.servicebus.windows.net:9093", "g1", eventhubs.tokens_for(client("sp-a")))
+    with pytest.raises(api.ApiError):
+        cb["oauth_cb"](None)
+    assert capsys.readouterr().out.startswith("WARNING     no Event Hubs token: TOKEN_UNAVAILABLE: "), (
+        "a refresh that fails says why: librdkafka keeps only that the callback raised"
+    )
+
+
+def test_topic_tokens_starts_with_a_token_in_hand(client, minted):
+    tokens = subscriber.topic_tokens(client("sp-a"))
+    assert len(minted.calls) == 1, "fetched before any Kafka client is built"
+    assert tokens.get()[0] == "token-1-of-sub_app_a_eventhubs" and len(minted.calls) == 1, "then cached"
 
 
 def test_the_token_is_cached_until_close_to_expiry():
