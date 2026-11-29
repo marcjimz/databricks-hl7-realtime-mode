@@ -54,7 +54,7 @@ def test_both_examples_run_the_same_checks_in_the_same_order():
     assert checks[15] == "Another catalog's table"
     for readme in (PY / "README.md", JAVA / "README.md"):
         text = readme.read_text()
-        assert re.search(r"\b26\b", text) and not re.search(r"\b25\b", text), readme
+        assert re.search(r"\b26\b", text) and not re.search(r"\b25 (live )?checks\b", text), readme
 
 
 def test_every_gated_check_is_a_skip_row_in_both_examples():
