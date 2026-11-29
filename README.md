@@ -55,7 +55,7 @@ Two deployment patterns, same rules, API, and app code either way:
 [subscriptions/README.md](subscriptions/README.md): one page. Prerequisites (a group, per app, the platform once), three
 deploy steps from a Git folder of this repo (configure, deploy the bundle, run the setup notebook), subscribe from a
 notebook, verify, operate. Nothing is created in Azure: your Event Hubs namespace, topics, and credentials already
-exist and are only named.
+exist and are only named. The whole model on one picture: [docs/diagrams/subscriptions-model.png](docs/diagrams/subscriptions-model.png).
 
 ## The HL7 Real-Time Mode demo
 

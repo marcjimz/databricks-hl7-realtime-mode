@@ -18,6 +18,12 @@ your topic (Event Hub) ◄── one notification per match ── hub (pipeline
 **Who may subscribe is decided by Unity Catalog, not by this repo.** The API compiles every rule as the caller, so a
 caller can subscribe to exactly what it can `SELECT`. There is no onboarding step: the first declare registers the app.
 
+![The model: table, hub, the subscribers' Event Hubs namespace, apps, and who is granted what](../docs/diagrams/subscriptions-model.png)
+
+The diagram (`docs/diagrams/subscriptions-model.drawio`, editable) is the whole model: ingest keeps its own Event Hubs
+namespace; the subscribers' namespace holds one relay topic per source table (or an app's own topic); the platform
+holds two UC service credentials (the hub sends, the group reads); an app brings one service principal in the group.
+
 ## Prerequisites
 
 1. **A group, `hl7-subscribers`** (your admin creates it once): `SELECT` on the source table and `USE CATALOG` /
