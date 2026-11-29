@@ -85,7 +85,14 @@ caller can subscribe to exactly what it can `SELECT`. There is no onboarding ste
 | Edit storms don't slow the others | rules are placed when they change, never per batch | harness `churn` |
 
 Harness: `examples/benchmarks/isolation.py` (40 apps × 40 rules over the table, with each failure injected while
-healthy apps are measured; its README has the scenarios and pass bars). Measured on dev, 2026-11-29: HARNESS_SUMMARY
+healthy apps are measured; its README has the scenarios and pass bars). Measured on dev, 2026-11-29 (44 virtual apps,
+1,642 rules over an Epic table, ~800 notifications/s; healthy p99 is pre → injection): a rule that fails on every
+record is FAILED alone and the others don't notice (13.0 → 8.8 s, 0 duplicates); a deleted topic opens only its app's
+circuit, and its 409 parked rows drain once when it's back (5.9 → 6.7 s); a consumer that can't keep up changes
+nothing for anyone (8.5 → 6.7 s); 240 rule edits in 8 minutes don't slow the others (9.8 → 10.1 s). In the no-fault
+baseline, one healthy app's own topic stalled once for 2 s: its 208 notifications were parked and drained within 6 s,
+0 duplicates, nothing else moved (9.2 → 8.9 s). Dups were 0 in every window. (The deleted-topic, slow-consumer, and
+edit-storm runs had the healthy apps sharing two topics; the baseline and bad-rule runs give each app its own.)
 
 ## Troubleshooting
 
