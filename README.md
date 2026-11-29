@@ -48,7 +48,7 @@ Copy the `example` target in [`databricks.yml`](databricks.yml), name it, and fi
 | `eh_namespace`, `eh_service_credential` | the subscribers' namespace and the hub's UC service credential |
 | `warehouse` | the serverless SQL warehouse, by name |
 | `registry_owner_role` | your Lakebase role ID (`databricks postgres list-roles projects/<project>/branches/production`; a user's is `firstname-lastname`) |
-| `registry_project`, `subscription_api_app` | names, unique per target in a workspace |
+| `registry_project`, `subscription_api_app`, `hub_schema` | names, unique per target in a workspace (the schema: per target in a catalog) |
 | `subscriber_group` | `hl7-subscribers`, or your group's name |
 
 ## Deploy

@@ -33,7 +33,7 @@ variables:
   catalog:
     description: Unity Catalog catalog of the hub's working schema (and of the silver tables, when the source is the silver topics). The deployer needs USE CATALOG and CREATE SCHEMA on it.
   hub_schema:
-    description: The hub pipelines' target schema in catalog (the bundle creates it; the hubs write no tables there).
+    description: The hub pipelines' target schema in catalog (the bundle creates it; the hubs write no tables there). One per target in a catalog.
     default: hl7_subscriptions
   subscription_tables:
     description: Streaming (Delta) tables apps subscribe to, a comma list of <catalog>.<schema>.<table>; each is a source named after its table (rules say FROM <table>). `silver` (the default) means none, so the hub reads the silver topics below.

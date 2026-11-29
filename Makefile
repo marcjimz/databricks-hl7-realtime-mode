@@ -20,6 +20,7 @@
 TARGET ?= dev
 DBX    := databricks
 BUNDLE := $(DBX) bundle -t $(TARGET)
+DBXT   := $(DBX) -t $(TARGET)  # a plain CLI command against the target's workspace (its host and profile)
 TF     := terraform -chdir=infra/azure
 
 ifdef PROFILE
@@ -40,8 +41,8 @@ HUBS       := subscription_hub subscription_hub_deferred
 DEMO_PIPES := hl7_bronze hl7_silver lakehouse epic_json
 GENERATORS := hl7_generator epic_json_generator
 summary     = $$($(BUNDLE) summary -o json | python3 -c "import sys,json;print(json.load(sys.stdin)['resources']['$(1)']['$(2)']['$(3)'])")
-active_runs = $(DBX) jobs list-runs --job-id $$id --active-only -o json | python3 -c 'import sys,json;print(len(json.load(sys.stdin) or []))'
-app_url     = $$($(DBX) apps get $(call summary,apps,subscription_api,name) -o json | python3 -c 'import sys,json;print(json.load(sys.stdin)["url"])')
+active_runs = $(DBXT) jobs list-runs --job-id $$id --active-only -o json | python3 -c 'import sys,json;print(len(json.load(sys.stdin) or []))'
+app_url     = $$($(DBXT) apps get $(call summary,apps,subscription_api,name) -o json | python3 -c 'import sys,json;print(json.load(sys.stdin)["url"])')
 
 .PHONY: help install validate deploy setup preflight registry stop examples demo clear-data up uc guard-dev test lint python-client
 
@@ -79,12 +80,12 @@ registry:
 	$(BUNDLE) run registry_init
 
 stop:
-	@for p in $(HUBS); do $(DBX) pipelines stop $(call summary,pipelines,$$p,id) >/dev/null && echo "stopped $$p"; done
-	@$(DBX) apps stop $(call summary,apps,subscription_api,name) >/dev/null 2>&1 && echo "stopped subscription_api" || true
+	@for p in $(HUBS); do $(DBXT) pipelines stop $(call summary,pipelines,$$p,id) >/dev/null && echo "stopped $$p"; done
+	@$(DBXT) apps stop $(call summary,apps,subscription_api,name) >/dev/null 2>&1 && echo "stopped subscription_api" || true
 ifeq ($(TARGET),dev)
-	@for j in $(GENERATORS); do id=$(call summary,jobs,$$j,id); $(DBX) jobs cancel-all-runs --job-id $$id >/dev/null; \
+	@for j in $(GENERATORS); do id=$(call summary,jobs,$$j,id); $(DBXT) jobs cancel-all-runs --job-id $$id >/dev/null; \
 	  while [ "$$($(active_runs))" != "0" ]; do sleep 5; done; echo "stopped $$j"; done
-	@for p in $(DEMO_PIPES); do $(DBX) pipelines stop $(call summary,pipelines,$$p,id) >/dev/null && echo "stopped $$p"; done
+	@for p in $(DEMO_PIPES); do $(DBXT) pipelines stop $(call summary,pipelines,$$p,id) >/dev/null && echo "stopped $$p"; done
 endif
 
 test:
@@ -118,7 +119,7 @@ demo: guard-dev deploy examples
 
 # A full refresh of the mirror empties the Delta tables the dashboard reads and restarts them at the live edge.
 clear-data: guard-dev
-	@$(DBX) pipelines stop $(call summary,pipelines,lakehouse,id) >/dev/null
+	@$(DBXT) pipelines stop $(call summary,pipelines,lakehouse,id) >/dev/null
 	@$(BUNDLE) run --no-wait --full-refresh-all lakehouse >/dev/null && echo "cleared; tables refill within ~2 minutes"
 
 # Azure (Terraform): the plan is applied only after you confirm it (never auto-approved); then Unity Catalog.
