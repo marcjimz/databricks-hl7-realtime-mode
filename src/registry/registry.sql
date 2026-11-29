@@ -1,9 +1,16 @@
 -- Subscription registry (Lakebase Postgres). Idempotent: infra/registry.py applies it on every `make registry`.
 --
 -- Only the Subscription API writes subscriptions (src/subscription_api, a Databricks App, as role
--- `subscription_service`). For each call it switches to the calling app's role (SET LOCAL ROLE), so the owner trigger
--- and row-level security below see the app, not the service. App roles are NOLOGIN and granted only to
--- `subscription_service`: an app can't connect or use the Lakebase Data API, so the API is the only way in.
+-- `subscription_service`). The first time a principal calls it, the API registers it (subscription_api.register, below):
+-- a NOLOGIN role in `subscriber` and an apps row, no platform step. For each call it then switches to the calling app's
+-- role (SET LOCAL ROLE), so the owner trigger and row-level security below see the app, not the service. App roles are
+-- granted only to `subscription_service` (SET, no INHERIT): an app can't connect or use the Lakebase Data API, so the
+-- API is the only way in.
+--
+-- What an app may read is Unity Catalog's call, not the registry's: the API compiles each rule as the caller, against
+-- the real table, and keeps checking (a rule it can no longer compile is disabled with disabled_reason). The registry
+-- holds who the app is, where its notifications go (its destination: its own Event Hub and the credential it reads it
+-- with, set by its first declare), which hub runs it, and its quota.
 --
 -- Hubs run the rules. Every app is assigned one by the platform (apps.hub): edp_shared, which the platform deploys, or a
 -- team's own hub, deployed from the hub/ bundle and serving only the apps assigned to it. A rule runs on its app's hub,
@@ -13,10 +20,11 @@
 -- itself); a team's hub runs as the team's service principal, a member of hub_<name>, which row-level security holds to
 -- its own apps and rows.
 --
--- A rule is Databricks SQL, compiled by Databricks against the app's own views when it is registered:
+-- A rule is Databricks SQL, compiled by Databricks as the app when it is registered:
 --   query: SELECT <fields> FROM <source> WHERE <where_sql>    (canonical; paste it into the SQL editor)
--- Domain errors raised here: APP_NOT_ONBOARDED, SOURCE_DENIED, FIELDS_DENIED, NOT_FOUND_OR_INACCESSIBLE, OWNERSHIP_DENIED,
--- TEMPLATE_DENIED, TIER_INVALID, RULE_LIMIT_REACHED.
+-- Domain errors raised here: APP_NOT_REGISTERED, FIELDS_REQUIRED, DESTINATION_REQUIRED, DESTINATION_TAKEN,
+-- DESTINATION_IMMUTABLE, NOT_FOUND_OR_INACCESSIBLE, OWNERSHIP_DENIED, STATE_INVALID, TIER_INVALID, RULE_LIMIT_REACHED,
+-- APP_RULE_LIMIT_REACHED.
 --
 -- Hub-written tables have no column defaults for hub or tier and may have been migrated (columns appended): name every
 -- column when writing.
@@ -44,31 +52,32 @@ CREATE TABLE IF NOT EXISTS subscription_registry.hubs (
 CREATE UNIQUE INDEX IF NOT EXISTS hubs_one_deferred ON subscription_registry.hubs ((true)) WHERE runs_deferred;
 INSERT INTO subscription_registry.hubs (name, runs_deferred) VALUES ('edp_shared', true) ON CONFLICT (name) DO NOTHING;
 
--- Platform-owned onboarding: who each app is, what it may read, and where its notifications go.
+-- Apps: one row per principal that has called the Subscription API (register, below, on first contact), where its
+-- notifications go, which hub runs it, and its quota. No grant: Unity Catalog decides what the app reads.
 CREATE TABLE IF NOT EXISTS subscription_registry.apps (
-  app_role          text PRIMARY KEY,  -- the app's NOLOGIN Postgres role (app_<name>)
-  app_name          text NOT NULL UNIQUE,
-  destination_topic text NOT NULL,     -- the app's own Event Hub
-  allowed_sources   text[] NOT NULL,
-  allowed_fields    text[] NOT NULL    -- readable and filterable columns (also the columns of its UC views)
+  app_role             text PRIMARY KEY,  -- its NOLOGIN Postgres role (app_<key>; an app the platform seeded may differ)
+  app_name             text NOT NULL UNIQUE,  -- the principal, lowercase
+  destination_topic    text,              -- its own Event Hub (NULL until its first declare names it)
+  service_principal    text UNIQUE,       -- the caller as the Apps proxy identifies it, lowercase: an SP's application ID,
+                                          -- or a person's email
+  eventhubs_credential text,              -- its own Unity Catalog service credential for that hub (ACCESS held by the app)
+  hub                  text NOT NULL DEFAULT 'edp_shared' REFERENCES subscription_registry.hubs,  -- runs its realtime
+                                          -- rules; the platform assigns it (UPDATE apps SET hub)
+  max_enabled_rules    int  NOT NULL DEFAULT 200  -- its quota, under its hub's cap (the API's HL7_APP_RULE_QUOTA)
 );
-ALTER TABLE subscription_registry.apps ADD COLUMN IF NOT EXISTS service_principal text UNIQUE;  -- application ID
--- The app's Unity Catalog service credential for its hub (sub_<app>_eventhubs): the Subscription API hands it out in
--- GET /api/v1/connection, so apps don't configure it.
+ALTER TABLE subscription_registry.apps ADD COLUMN IF NOT EXISTS service_principal text UNIQUE;
 ALTER TABLE subscription_registry.apps ADD COLUMN IF NOT EXISTS eventhubs_credential text;
--- The hub that runs its realtime rules (the platform assigns it: infra/registry.py, from Terraform's subscriber_apps).
 ALTER TABLE subscription_registry.apps ADD COLUMN IF NOT EXISTS hub text NOT NULL DEFAULT 'edp_shared'
   REFERENCES subscription_registry.hubs;
+ALTER TABLE subscription_registry.apps ADD COLUMN IF NOT EXISTS max_enabled_rules int NOT NULL DEFAULT 200;
 
--- Data templates: the platform's named grants per workflow (a set of sources and columns within the app's grant). A
--- subscription that names one may read, filter on, and receive only those columns.
-CREATE TABLE IF NOT EXISTS subscription_registry.templates (
-  app_role text NOT NULL REFERENCES subscription_registry.apps ON DELETE CASCADE,
-  name     text NOT NULL,
-  sources  text[] NOT NULL,
-  fields   text[] NOT NULL,
-  PRIMARY KEY (app_role, name)
-);
+-- Migration from platform onboarding (2026-11): apps register themselves and Unity Catalog decides what they read, so
+-- the per-app grant (allowed_sources, allowed_fields, and the templates that narrowed it) goes, and the destination
+-- comes with the first declare instead of the onboarding row. Rules, verdicts, and hubs stay.
+DROP VIEW IF EXISTS subscription_monitor.subscriptions;  -- read the template; recreated below
+ALTER TABLE subscription_registry.apps DROP COLUMN IF EXISTS allowed_sources, DROP COLUMN IF EXISTS allowed_fields,
+  ALTER COLUMN destination_topic DROP NOT NULL;
+DROP TABLE IF EXISTS subscription_registry.templates;
 
 CREATE SEQUENCE IF NOT EXISTS subscription_registry.generation;
 
@@ -87,10 +96,12 @@ CREATE TABLE IF NOT EXISTS subscription_registry.subscriptions (
   UNIQUE (owner, name)
 );
 CREATE INDEX IF NOT EXISTS subscriptions_generation ON subscription_registry.subscriptions (generation);
--- The data template it is held to (NULL: the app's whole grant), and its delivery tier: realtime (the clinical hub,
--- seconds) or deferred (a separate hub on a longer trigger, for work that can wait, e.g. billing).
-ALTER TABLE subscription_registry.subscriptions ADD COLUMN IF NOT EXISTS template text;
+-- Its delivery tier: realtime (the clinical hub, seconds) or deferred (a separate hub on a longer trigger, for work that
+-- can wait, e.g. billing). disabled_reason: why the API disabled it ('ACCESS_REVOKED: <Databricks' error class>': the
+-- caller can no longer compile it); NULL for a rule the app cancelled itself, and always NULL while enabled.
 ALTER TABLE subscription_registry.subscriptions ADD COLUMN IF NOT EXISTS tier text NOT NULL DEFAULT 'realtime';
+ALTER TABLE subscription_registry.subscriptions ADD COLUMN IF NOT EXISTS disabled_reason text;
+ALTER TABLE subscription_registry.subscriptions DROP COLUMN IF EXISTS template;  -- went with the templates (above)
 
 -- Migration from structured predicates (2026-11): their owners were the old SP-named roles, so the rows go; apps
 -- re-register their SQL rules on their next run.
@@ -237,7 +248,7 @@ CREATE TABLE IF NOT EXISTS subscription_registry.revisions (
   where_sql       text,
   fields          text[] NOT NULL,
   topic           text NOT NULL,
-  granted         text[] NOT NULL,     -- the columns it was held to (its template's, or the app's grant)
+  granted         text[] NOT NULL,     -- the columns it was held to (its source's)
   captured_at     timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (hub, subscription_id, revision)
 );
@@ -351,6 +362,12 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = subscription_registry AS 
   SELECT max_enabled_rules FROM subscription_registry.hubs WHERE name = p_hub
 $$;
 
+-- Whether another app than `p_app` delivers to `p_topic` (apps only see their own row): for the destination check.
+CREATE OR REPLACE FUNCTION subscription_registry.topic_taken(p_topic text, p_app text) RETURNS bool
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = subscription_registry AS $$
+  SELECT EXISTS (SELECT 1 FROM subscription_registry.apps WHERE destination_topic = p_topic AND app_role <> p_app)
+$$;
+
 -- Onboard a team's hub (infra/registry.py, as the registry owner): its row and its role. Then grant the role to the
 -- identity its pipeline runs as:   GRANT hub_<name> TO "<application ID>";   (the role needs nothing else: `hub` holds
 -- every grant, and row-level security keys on membership in hub_<name>). Off-boarding: reassign its apps, then
@@ -371,43 +388,82 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------------------------------------------------------------
+-- Register a principal on its first contact (the Subscription API, as subscription_service, then SET LOCAL ROLE to the
+-- new role in the same transaction). SECURITY DEFINER, owned by the registry owner, because the service may create
+-- neither roles nor rows: it creates the app's NOLOGIN role in `subscriber` if missing, lets the service SET ROLE to it
+-- (and inherit nothing from it), and upserts the apps row: no destination yet, the hub untouched, the quota from the
+-- API's environment. Idempotent and serialized per principal (two first contacts at once make one role and one row).
+-- The role's name is derived from the principal so it is unique and fits a Postgres name: app_<16 hex of sha256>.
+CREATE OR REPLACE FUNCTION subscription_api.register(p_principal text, p_quota int DEFAULT 200)
+RETURNS subscription_registry.apps LANGUAGE plpgsql SECURITY DEFINER SET search_path = subscription_registry AS $$
+DECLARE principal text := lower(p_principal); app subscription_registry.apps;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('subscription_registry.register:' || principal));
+  SELECT * INTO app FROM subscription_registry.apps WHERE lower(service_principal) = principal;
+  IF NOT FOUND THEN
+    INSERT INTO subscription_registry.apps (app_role, app_name, service_principal, max_enabled_rules)
+      VALUES ('app_' || left(encode(sha256(convert_to(principal, 'UTF8')), 'hex'), 16), principal, principal, p_quota)
+      RETURNING * INTO app;
+  ELSIF app.max_enabled_rules <> p_quota THEN
+    UPDATE subscription_registry.apps SET max_enabled_rules = p_quota WHERE app_role = app.app_role RETURNING * INTO app;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = app.app_role) THEN
+    EXECUTE format('CREATE ROLE %I NOLOGIN IN ROLE subscriber', app.app_role);
+  END IF;
+  EXECUTE format('GRANT %I TO subscription_service WITH SET TRUE, INHERIT FALSE', app.app_role);
+  RETURN app;
+END $$;
+
+-- ---------------------------------------------------------------------------------------------------------------------
 -- Every write to subscriptions goes through here: the owner is the acting role (the app, never the service), the app
--- must be onboarded and granted the source and fields, and revision/generation are server-assigned.
+-- must be registered with a destination, revision/generation are server-assigned, and the hub's cap and the app's
+-- quota hold.
 CREATE OR REPLACE FUNCTION subscription_registry.stamp() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE app subscription_registry.apps; tpl subscription_registry.templates; new_rule bool; target text; cap int;
+DECLARE app subscription_registry.apps; new_rule bool; target text; cap int;
 BEGIN
   IF TG_OP = 'UPDATE' AND (NEW.owner <> OLD.owner OR NEW.name <> OLD.name OR NEW.subscription_id <> OLD.subscription_id) THEN
     RAISE EXCEPTION 'OWNERSHIP_DENIED: owner, name, and id are immutable' USING ERRCODE = '42501';
   END IF;
   NEW.owner := current_user;
   SELECT * INTO app FROM subscription_registry.apps WHERE app_role = current_user;
-  IF NOT FOUND THEN RAISE EXCEPTION 'APP_NOT_ONBOARDED: % has no app binding', current_user USING ERRCODE = '42501'; END IF;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'APP_NOT_REGISTERED: % has no app row (the Subscription API registers a caller on first contact)',
+      current_user USING ERRCODE = '42501';
+  END IF;
   IF NEW.enabled THEN
-    IF NOT NEW.source = ANY (app.allowed_sources) THEN
-      RAISE EXCEPTION 'SOURCE_DENIED: % is not granted to this app', NEW.source USING ERRCODE = '42501';
+    IF cardinality(NEW.fields) = 0 THEN
+      RAISE EXCEPTION 'FIELDS_REQUIRED: a rule selects at least one column' USING ERRCODE = '22023';
     END IF;
-    IF cardinality(NEW.fields) = 0 OR NOT NEW.fields <@ app.allowed_fields THEN
-      RAISE EXCEPTION 'FIELDS_DENIED: % not granted to this app',
-        (SELECT coalesce(array_agg(x), '{}') FROM unnest(NEW.fields) x WHERE x <> ALL (app.allowed_fields))
-        USING ERRCODE = '42501';
+    IF app.destination_topic IS NULL THEN
+      RAISE EXCEPTION 'DESTINATION_REQUIRED: % has no destination; declare with one (your topic and credential) first',
+        app.app_name USING ERRCODE = '22023';
     END IF;
-    IF NEW.template IS NOT NULL THEN
-      SELECT * INTO tpl FROM subscription_registry.templates WHERE app_role = current_user AND name = NEW.template;
-      IF NOT FOUND THEN
-        RAISE EXCEPTION 'TEMPLATE_DENIED: template % is not granted to this app', NEW.template USING ERRCODE = '42501';
-      END IF;
-      IF NOT NEW.source = ANY (tpl.sources) OR NOT NEW.fields <@ tpl.fields THEN
-        RAISE EXCEPTION 'TEMPLATE_DENIED: template % allows % of %', NEW.template, tpl.fields, tpl.sources
-          USING ERRCODE = '42501';
-      END IF;
+    IF NEW.disabled_reason IS NOT NULL THEN
+      RAISE EXCEPTION 'STATE_INVALID: an enabled rule has no disabled_reason (only a revoked, disabled rule does)'
+        USING ERRCODE = '22023';
     END IF;
   END IF;
   IF NEW.tier NOT IN ('realtime', 'deferred') THEN
     RAISE EXCEPTION 'TIER_INVALID: tier is realtime or deferred, not %', NEW.tier USING ERRCODE = '22023';
   END IF;
+  -- The app's quota: its enabled rules, whatever their tier. One writer at a time per app. (An upsert fires the INSERT
+  -- trigger even when it becomes an UPDATE: an already enabled name isn't a new rule.)
+  IF TG_OP = 'UPDATE' THEN
+    new_rule := NEW.enabled AND NOT OLD.enabled;
+  ELSE
+    new_rule := NEW.enabled AND NOT EXISTS (SELECT 1 FROM subscription_registry.subscriptions x
+                                            WHERE x.owner = current_user AND x.name = NEW.name AND x.enabled);
+  END IF;
+  IF new_rule THEN
+    PERFORM pg_advisory_xact_lock(hashtext('subscription_registry.app_rules:' || current_user));
+    IF (SELECT count(*) FROM subscription_registry.subscriptions x WHERE x.owner = current_user AND x.enabled)
+       >= app.max_enabled_rules THEN
+      RAISE EXCEPTION 'APP_RULE_LIMIT_REACHED: % runs at most % rules; cancel one first', app.app_name,
+        app.max_enabled_rules USING ERRCODE = '54000';
+    END IF;
+  END IF;
   -- The rule cap of the hub that will run it, per tier, across every app on that hub. One writer at a time per hub and
   -- tier, so two apps can't both take the last slot. Moving an enabled rule to another tier takes a slot there.
-  -- (An upsert fires the INSERT trigger even when it becomes an UPDATE: an already enabled name isn't a new rule.)
   IF TG_OP = 'UPDATE' THEN
     new_rule := NEW.enabled AND (NOT OLD.enabled OR NEW.tier <> OLD.tier);
   ELSE
@@ -436,6 +492,34 @@ DROP TRIGGER IF EXISTS stamp ON subscription_registry.subscriptions;
 CREATE TRIGGER stamp BEFORE INSERT OR UPDATE ON subscription_registry.subscriptions
   FOR EACH ROW EXECUTE FUNCTION subscription_registry.stamp();
 
+-- An app's destination (set_destination below, or any write as the app): its topic must not be another app's
+-- (DESTINATION_TAKEN), and it can't move while the app has enabled rules, which the hub is delivering to the old one
+-- (DESTINATION_IMMUTABLE: cancel them first, then declare with the new destination). The credential may change at any
+-- time: only the app reads with it. The platform (not an app) may assign any topic, a shared one included.
+CREATE OR REPLACE FUNCTION subscription_registry.destination_stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM subscription_registry.apps WHERE app_role = current_user) THEN
+    RETURN NEW;  -- the platform, not an app (an app sees its own row)
+  END IF;
+  IF NEW.destination_topic IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(hashtext('subscription_registry.destination:' || NEW.destination_topic));
+    IF subscription_registry.topic_taken(NEW.destination_topic, NEW.app_role) THEN
+      RAISE EXCEPTION 'DESTINATION_TAKEN: topic % is another app''s destination', NEW.destination_topic
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+  IF OLD.destination_topic IS NOT NULL
+     AND EXISTS (SELECT 1 FROM subscription_registry.subscriptions WHERE owner = NEW.app_role AND enabled) THEN
+    RAISE EXCEPTION 'DESTINATION_IMMUTABLE: % has enabled rules delivering to %; cancel them (declare an empty set), '
+      'then declare with the new destination', NEW.app_name, OLD.destination_topic USING ERRCODE = '42501';
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS destination_stamp ON subscription_registry.apps;
+CREATE TRIGGER destination_stamp BEFORE UPDATE OF destination_topic ON subscription_registry.apps
+  FOR EACH ROW WHEN (NEW.destination_topic IS DISTINCT FROM OLD.destination_topic)
+  EXECUTE FUNCTION subscription_registry.destination_stamp();
+
 -- ---------------------------------------------------------------------------------------------------------------------
 -- Row-level security: an app sees and writes only its own rows; a team's hub reads only the rules it runs and writes
 -- only its own rows. edp_shared runs as the registry owner (bypasses RLS) and filters by hub itself.
@@ -443,7 +527,6 @@ ALTER TABLE subscription_registry.hubs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE subscription_registry.apps ENABLE ROW LEVEL SECURITY;
 ALTER TABLE subscription_registry.subscriptions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE subscription_registry.status ENABLE ROW LEVEL SECURITY;
-ALTER TABLE subscription_registry.templates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE subscription_registry.hub_heartbeat ENABLE ROW LEVEL SECURITY;
 ALTER TABLE subscription_registry.hub_progress ENABLE ROW LEVEL SECURITY;
 ALTER TABLE subscription_registry.revisions ENABLE ROW LEVEL SECURITY;
@@ -452,10 +535,11 @@ ALTER TABLE subscription_registry.replays ENABLE ROW LEVEL SECURITY;
 ALTER TABLE subscription_registry.pending ENABLE ROW LEVEL SECURITY;
 ALTER TABLE subscription_registry.app_delivery ENABLE ROW LEVEL SECURITY;
 ALTER TABLE subscription_registry.app_delivery_log ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS own ON subscription_registry.templates;
-CREATE POLICY own ON subscription_registry.templates FOR SELECT TO subscriber USING (app_role = current_user);
 DROP POLICY IF EXISTS own ON subscription_registry.apps;
 CREATE POLICY own ON subscription_registry.apps FOR SELECT TO subscriber USING (app_role = current_user);
+DROP POLICY IF EXISTS own_destination ON subscription_registry.apps;  -- its destination columns only (grants below)
+CREATE POLICY own_destination ON subscription_registry.apps FOR UPDATE TO subscriber
+  USING (app_role = current_user) WITH CHECK (app_role = current_user);
 DROP POLICY IF EXISTS service ON subscription_registry.apps;  -- the service maps a verified caller to its app role
 CREATE POLICY service ON subscription_registry.apps FOR SELECT TO subscription_service USING (true);
 DROP POLICY IF EXISTS own ON subscription_registry.subscriptions;
@@ -470,16 +554,13 @@ CREATE POLICY own ON subscription_registry.hub_heartbeat FOR SELECT TO subscribe
   USING (hub = subscription_registry.runs_on((SELECT a.hub FROM subscription_registry.apps a
                                               WHERE a.app_role = current_user), tier));
 
--- A hub reads its own row, its apps, their templates, and the rules it runs (its apps' realtime rules; every app's
--- deferred rules on the hub that runs them) ...
+-- A hub reads its own row, its apps, and the rules it runs (its apps' realtime rules; every app's deferred rules on the
+-- hub that runs them) ...
 DROP POLICY IF EXISTS hub_reads ON subscription_registry.hubs;
 CREATE POLICY hub_reads ON subscription_registry.hubs FOR SELECT TO hub
   USING (name IN (SELECT subscription_registry.hubs_of(current_user)));
 DROP POLICY IF EXISTS hub_reads ON subscription_registry.apps;
 CREATE POLICY hub_reads ON subscription_registry.apps FOR SELECT TO hub
-  USING (app_role IN (SELECT subscription_registry.hub_apps(current_user)));
-DROP POLICY IF EXISTS hub_reads ON subscription_registry.templates;
-CREATE POLICY hub_reads ON subscription_registry.templates FOR SELECT TO hub
   USING (app_role IN (SELECT subscription_registry.hub_apps(current_user)));
 DROP POLICY IF EXISTS hub_reads ON subscription_registry.subscriptions;
 CREATE POLICY hub_reads ON subscription_registry.subscriptions FOR SELECT TO hub
@@ -496,41 +577,72 @@ DO $$ DECLARE t text; BEGIN
 END $$;
 
 -- ---------------------------------------------------------------------------------------------------------------------
--- API, called by the Subscription API as the app's role. SECURITY INVOKER: RLS and the trigger see the app.
-DROP FUNCTION IF EXISTS subscription_api.subscribe(text, text, text, text, text[]);  -- before template and tier
+-- API, called by the Subscription API as the app's role. SECURITY INVOKER: RLS and the triggers see the app.
+DROP FUNCTION IF EXISTS subscription_api.subscribe(text, text, text, text, text[]);  -- before tier
+DROP FUNCTION IF EXISTS subscription_api.subscribe(text, text, text, text, text[], text, text);  -- with a template
 CREATE OR REPLACE FUNCTION subscription_api.subscribe(p_name text, p_source text, p_query text, p_where text,
-                                                      p_fields text[], p_template text DEFAULT NULL,
-                                                      p_tier text DEFAULT 'realtime')
+                                                      p_fields text[], p_tier text DEFAULT 'realtime')
 RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER AS $$
 DECLARE s subscription_registry.subscriptions; topic text; app_hub text;
 BEGIN
-  INSERT INTO subscription_registry.subscriptions AS t (owner, name, source, query, where_sql, fields, template, tier)
-    VALUES (current_user, p_name, p_source, p_query, p_where, p_fields, p_template, p_tier)
+  INSERT INTO subscription_registry.subscriptions AS t (owner, name, source, query, where_sql, fields, tier)
+    VALUES (current_user, p_name, p_source, p_query, p_where, p_fields, p_tier)
     ON CONFLICT (owner, name) DO UPDATE
       SET source = excluded.source, query = excluded.query, where_sql = excluded.where_sql, fields = excluded.fields,
-          template = excluded.template, tier = excluded.tier, enabled = true
-      WHERE (t.source, t.query, t.fields, t.template, t.tier, t.enabled)
-            IS DISTINCT FROM (excluded.source, excluded.query, excluded.fields, excluded.template, excluded.tier, true)
+          tier = excluded.tier, enabled = true, disabled_reason = NULL
+      WHERE (t.source, t.query, t.fields, t.tier, t.enabled)
+            IS DISTINCT FROM (excluded.source, excluded.query, excluded.fields, excluded.tier, true)
     RETURNING * INTO s;
   IF s.subscription_id IS NULL THEN  -- identical definition: no new revision
     SELECT * INTO s FROM subscription_registry.subscriptions WHERE owner = current_user AND name = p_name;
   END IF;
   SELECT destination_topic, hub INTO topic, app_hub FROM subscription_registry.apps WHERE app_role = current_user;
   RETURN jsonb_build_object('subscriptionId', s.subscription_id, 'name', s.name, 'revision', s.revision,
-    'state', 'ACCEPTED', 'query', s.query, 'destination', topic, 'template', s.template, 'tier', s.tier,
+    'state', 'ACCEPTED', 'query', s.query, 'destination', topic, 'tier', s.tier,
     'hub', subscription_registry.runs_on(app_hub, s.tier));
 END $$;
 
+-- Cancel one rule: the app's own, or one the API revoked (which then counts as cancelled, not failed).
 CREATE OR REPLACE FUNCTION subscription_api.unsubscribe(p_name text)
 RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER AS $$
 DECLARE s subscription_registry.subscriptions;
 BEGIN
-  UPDATE subscription_registry.subscriptions SET enabled = false
-    WHERE owner = current_user AND name = p_name AND enabled RETURNING * INTO s;
+  UPDATE subscription_registry.subscriptions SET enabled = false, disabled_reason = NULL
+    WHERE owner = current_user AND name = p_name AND (enabled OR disabled_reason IS NOT NULL) RETURNING * INTO s;
   IF s.subscription_id IS NULL THEN
     RAISE EXCEPTION 'NOT_FOUND_OR_INACCESSIBLE: no active subscription %', p_name USING ERRCODE = 'P0002';
   END IF;
   RETURN jsonb_build_object('subscriptionId', s.subscription_id, 'name', s.name, 'revision', s.revision, 'state', 'CANCELLING');
+END $$;
+
+-- The app's destination: its own topic (where the hub delivers) and the Unity Catalog service credential it reads it
+-- with. Checked by destination_stamp (DESTINATION_TAKEN, DESTINATION_IMMUTABLE).
+CREATE OR REPLACE FUNCTION subscription_api.set_destination(p_topic text, p_credential text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER AS $$
+DECLARE a subscription_registry.apps;
+BEGIN
+  IF p_topic IS NULL OR p_credential IS NULL THEN
+    RAISE EXCEPTION 'DESTINATION_REQUIRED: a destination is your topic and your credential' USING ERRCODE = '22023';
+  END IF;
+  UPDATE subscription_registry.apps SET destination_topic = p_topic, eventhubs_credential = p_credential
+    WHERE app_role = current_user RETURNING * INTO a;
+  IF a.app_role IS NULL THEN
+    RAISE EXCEPTION 'APP_NOT_REGISTERED: % has no app row', current_user USING ERRCODE = '42501';
+  END IF;
+  RETURN jsonb_build_object('topic', a.destination_topic, 'credential', a.eventhubs_credential);
+END $$;
+
+-- The API found the app can no longer compile its rules on a source (its Unity Catalog access went): every enabled rule
+-- on it (every source, when none is given) is disabled with the reason, so the hub stops delivering what the app may
+-- not read. Subscribing again clears it.
+CREATE OR REPLACE FUNCTION subscription_api.revoke(p_reason text, p_source text DEFAULT NULL)
+RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER AS $$
+DECLARE names text[];
+BEGIN
+  WITH r AS (UPDATE subscription_registry.subscriptions SET enabled = false, disabled_reason = p_reason
+             WHERE owner = current_user AND enabled AND (p_source IS NULL OR source = p_source) RETURNING name)
+  SELECT coalesce(array_agg(name ORDER BY name), '{}') INTO names FROM r;
+  RETURN jsonb_build_object('revoked', to_jsonb(names), 'reason', p_reason);
 END $$;
 
 -- The caller's subscriptions with the hub that runs each and its verdict for the current revision (only that hub's
@@ -548,8 +660,8 @@ RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER AS $$
   SELECT jsonb_build_object(
     'subscriptions', coalesce((SELECT jsonb_agg(jsonb_build_object(
         'subscriptionId', s.subscription_id, 'name', s.name, 'revision', s.revision, 'enabled', s.enabled,
-        'source', s.source, 'query', s.query, 'fields', s.fields, 'template', s.template, 'tier', s.tier,
-        'hub', s.runs_on,
+        'source', s.source, 'query', s.query, 'fields', s.fields, 'tier', s.tier, 'hub', s.runs_on,
+        'disabledReason', s.disabled_reason,
         'state', CASE WHEN st.revision = s.revision THEN st.state ELSE 'PENDING' END,
         'error', CASE WHEN st.revision = s.revision THEN st.error END) ORDER BY s.name)
       FROM subs s LEFT JOIN subscription_registry.status st
@@ -567,11 +679,12 @@ $$;
 -- Every app's rules in one place, so it's for the platform team only: nothing here is granted to `subscriber`.
 CREATE SCHEMA IF NOT EXISTS subscription_monitor;
 
--- (Columns are only appended: the dashboards and the Power BI views read these by name.)
+-- (Columns are only appended: the dashboards and the Power BI views read these by name. `template` stays, always NULL,
+-- from the data templates that went with platform onboarding.)
 DROP VIEW IF EXISTS subscription_monitor.subscriptions;  -- views only: dropped and recreated, so columns can change
 CREATE VIEW subscription_monitor.subscriptions AS
 SELECT a.app_name, a.service_principal, s.name AS subscription, s.revision, s.source,
-       s.query AS rule, array_to_string(s.fields, ', ') AS fields, s.template, s.tier,
+       s.query AS rule, array_to_string(s.fields, ', ') AS fields, NULL::text AS template, s.tier,
        CASE WHEN st.revision = s.revision THEN st.state WHEN s.enabled THEN 'PENDING' ELSE 'CANCELLING' END AS state,
        CASE WHEN st.revision = s.revision THEN st.error END AS error,
        s.updated_at AS registered_at,
@@ -581,7 +694,8 @@ SELECT a.app_name, a.service_principal, s.name AS subscription, s.revision, s.so
        x.hub,  -- the hub that runs it
        CASE WHEN st.revision = s.revision THEN st.placed_at END AS placed_at,
        CASE WHEN st.revision = s.revision
-            THEN round(extract(epoch FROM st.placed_at - s.updated_at)::numeric, 1)::float8 END AS seconds_to_place
+            THEN round(extract(epoch FROM st.placed_at - s.updated_at)::numeric, 1)::float8 END AS seconds_to_place,
+       s.disabled_reason  -- 'ACCESS_REVOKED: ...' when the API disabled it
 FROM subscription_registry.subscriptions s
 LEFT JOIN subscription_registry.apps a ON a.app_role = s.owner
 CROSS JOIN LATERAL (SELECT subscription_registry.runs_on(a.hub, s.tier) AS hub) x
@@ -605,27 +719,36 @@ REVOKE ALL ON SCHEMA subscription_monitor FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA subscription_monitor FROM PUBLIC;
 
 -- ---------------------------------------------------------------------------------------------------------------------
--- Grants. App roles get the API plus the RLS-filtered table access its INVOKER functions need. The service gets no
--- grants of its own: membership in each app role (infra/registry.py) lets it SET ROLE to its caller, and its policy on
--- apps lets it map a verified caller to that role. A team's hub gets what `hub` has, through hub_<name>: read the rules
--- it runs, write its own rows (row-level security above). Nothing by default.
+-- Grants. App roles get the API plus the RLS-filtered table access its INVOKER functions need (their own destination
+-- columns included). The service inherits nothing from the app roles (register grants them WITH INHERIT FALSE), so it
+-- gets its own: register, the apps lookup that maps a verified caller to its role, and runs_on (the default hub). A
+-- team's hub gets what `hub` has, through hub_<name>: read the rules it runs, write its own rows (row-level security
+-- above). Nothing by default.
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA subscription_api FROM PUBLIC;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA subscription_registry FROM PUBLIC;
 GRANT USAGE ON SCHEMA subscription_api, subscription_registry TO subscriber;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA subscription_api TO subscriber;
-GRANT EXECUTE ON FUNCTION subscription_registry.stamp(), subscription_registry.enabled_rules(text, text),
-                          subscription_registry.rule_cap(text), subscription_registry.runs_on(text, text) TO subscriber;
-GRANT SELECT ON subscription_registry.apps, subscription_registry.status, subscription_registry.hub_heartbeat,
-                subscription_registry.templates TO subscriber;
+REVOKE EXECUTE ON FUNCTION subscription_api.register(text, int) FROM subscriber;  -- the service only
+GRANT EXECUTE ON FUNCTION subscription_registry.stamp(), subscription_registry.destination_stamp(),
+                          subscription_registry.enabled_rules(text, text), subscription_registry.rule_cap(text),
+                          subscription_registry.runs_on(text, text), subscription_registry.topic_taken(text, text)
+  TO subscriber;
+GRANT SELECT ON subscription_registry.apps, subscription_registry.status, subscription_registry.hub_heartbeat
+  TO subscriber;
+GRANT UPDATE (destination_topic, eventhubs_credential) ON subscription_registry.apps TO subscriber;
 GRANT SELECT, INSERT, UPDATE ON subscription_registry.subscriptions TO subscriber;
 GRANT USAGE ON SEQUENCE subscription_registry.generation TO subscriber;
+
+GRANT USAGE ON SCHEMA subscription_api, subscription_registry TO subscription_service;
+GRANT EXECUTE ON FUNCTION subscription_api.register(text, int), subscription_registry.runs_on(text, text)
+  TO subscription_service;
+GRANT SELECT ON subscription_registry.apps TO subscription_service;
 
 GRANT USAGE ON SCHEMA subscription_registry TO hub;
 GRANT EXECUTE ON FUNCTION subscription_registry.runs_on(text, text), subscription_registry.executing_hub(text, text),
                           subscription_registry.hubs_of(name), subscription_registry.hub_apps(name),
                           subscription_registry.status_stamp() TO hub;
-GRANT SELECT ON subscription_registry.hubs, subscription_registry.apps, subscription_registry.templates,
-                subscription_registry.subscriptions TO hub;
+GRANT SELECT ON subscription_registry.hubs, subscription_registry.apps, subscription_registry.subscriptions TO hub;
 GRANT SELECT, INSERT, UPDATE, DELETE ON subscription_registry.status, subscription_registry.hub_heartbeat,
                 subscription_registry.hub_progress, subscription_registry.revisions, subscription_registry.bindings,
                 subscription_registry.replays, subscription_registry.pending, subscription_registry.app_delivery,

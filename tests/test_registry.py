@@ -1,10 +1,13 @@
 """The subscription registry (src/registry/registry.sql) against a real, throwaway PostgreSQL.
 
-Apps are NOLOGIN roles in `subscriber`; the Subscription API connects as a member of `subscription_service` and acts as
-the calling app with SET LOCAL ROLE, as on Lakebase. (Tests also connect as an app role directly, to show that even a
-caller who got that far can't reach another app's rows.) Skipped when no local PostgreSQL server is installed.
+Apps are NOLOGIN roles in `subscriber`, created by the registry itself the first time a principal calls the API
+(subscription_api.register, as `subscription_service`); the Subscription API acts as the calling app with SET LOCAL
+ROLE, as on Lakebase. (Tests also connect as an app role directly, to show that even a caller who got that far can't
+reach another app's rows.) Skipped when no local PostgreSQL server is installed.
 """
 
+import hashlib
+import threading
 from pathlib import Path
 
 import pytest
@@ -75,10 +78,12 @@ def test_resubscribing_the_same_rule_keeps_the_revision_and_a_change_adds_one(pg
     assert same["revision"] == first["revision"] and changed["revision"] == first["revision"] + 1
 
 
-def test_grants_bound_sources_and_output_fields(pg):
-    assert error(pg("app_a"), "x", source="silver_encounters") == "SOURCE_DENIED"
-    assert error(pg("app_a"), "x", fields=["patient_id", "units"]) == "FIELDS_DENIED"
-    assert error(pg("stranger"), "x") == "APP_NOT_ONBOARDED"
+def test_a_rule_selects_at_least_one_column_and_only_a_registered_app_writes(pg):
+    """What an app may read is Unity Catalog's call (the API compiles as the caller): the registry holds no grant. It
+    still refuses a rule with nothing to deliver, and a role without an app row."""
+    assert error(pg("app_a"), "x", fields=[]) == "FIELDS_REQUIRED"
+    assert subscribe(pg("app_a"), "any-source", source="silver_encounters")["state"] == "ACCEPTED"
+    assert error(pg("stranger"), "x") == "APP_NOT_REGISTERED"
 
 
 def test_the_service_acts_only_as_the_calling_app(pg):
@@ -92,8 +97,8 @@ def test_the_service_acts_only_as_the_calling_app(pg):
     with pytest.raises(pg8000.DatabaseError, match="permission denied"):
         api.run("SET LOCAL ROLE stranger")  # not an app the service was granted
     api.run("ROLLBACK")
-    with pytest.raises(pg8000.DatabaseError, match="APP_NOT_ONBOARDED"):
-        subscribe(pg("api"), "as-itself")  # without SET ROLE the service owns nothing
+    with pytest.raises(pg8000.DatabaseError, match="permission denied for function subscribe"):
+        subscribe(pg("api"), "as-itself")  # without SET ROLE the service can't even subscribe (it inherits nothing)
 
 
 def test_the_service_maps_a_verified_caller_to_its_app_but_sees_no_subscriptions_as_itself(pg):
@@ -102,7 +107,8 @@ def test_the_service_maps_a_verified_caller_to_its_app_but_sees_no_subscriptions
     )
     api = pg("api")
     assert api.run("SELECT app_role FROM subscription_registry.apps WHERE service_principal = 'sp-b'")[0][0] == "app_b"
-    assert api.run("SELECT count(*) FROM subscription_registry.subscriptions")[0][0] == 0  # RLS: owner is the app
+    with pytest.raises(pg8000.DatabaseError, match="permission denied for table subscriptions"):
+        api.run("SELECT count(*) FROM subscription_registry.subscriptions")  # it inherits nothing from the app roles
 
 
 def test_apps_cannot_see_or_take_over_each_others_subscriptions(pg):
@@ -127,14 +133,14 @@ def test_the_same_name_in_two_apps_is_two_subscriptions(pg):
 
 
 def test_direct_writes_are_validated_too(pg):
-    with pytest.raises(pg8000.DatabaseError, match="FIELDS_DENIED"):
-        pg("app_a").run("UPDATE subscription_registry.subscriptions SET fields = '{units}' WHERE name = 'low-hgb'")
+    with pytest.raises(pg8000.DatabaseError, match="FIELDS_REQUIRED"):
+        pg("app_a").run("UPDATE subscription_registry.subscriptions SET fields = '{}' WHERE name = 'low-hgb'")
 
 
-def test_apps_cannot_write_status_or_onboarding(pg):
+def test_apps_cannot_write_status_or_their_own_quota_or_hub(pg):
     a = pg("app_a")
     with pytest.raises(pg8000.DatabaseError, match="permission denied"):
-        a.run("UPDATE subscription_registry.apps SET allowed_fields = '{units}'")
+        a.run("UPDATE subscription_registry.apps SET max_enabled_rules = 9999")
     with pytest.raises(pg8000.DatabaseError, match="permission denied"):
         a.run(
             "INSERT INTO subscription_registry.status (subscription_id, hub, revision, state) "
@@ -242,11 +248,11 @@ def test_registry_sql_is_idempotent(pg):
     pg().run(SQL)  # applied on every `make registry`
 
 
-def subscribe_as(conn, name, template=None, tier="realtime", fields=("patient_id", "value_num"), where="value_num > 6"):
+def subscribe_as(conn, name, tier="realtime", fields=("patient_id", "value_num"), where="value_num > 6"):
     return conn.run(
-        "SELECT subscription_api.subscribe(:n, 'silver_observations', :q, :w, CAST(:f AS text[]), :t, :tier)",
+        "SELECT subscription_api.subscribe(:n, 'silver_observations', :q, :w, CAST(:f AS text[]), :tier)",
         n=name, q=f"SELECT {', '.join(fields)} FROM silver_observations WHERE {where}", w=where, f=list(fields),
-        t=template, tier=tier,
+        tier=tier,
     )[0][0]  # fmt: skip
 
 
@@ -256,19 +262,6 @@ def refused(conn, *args, **kwargs):
     return e.value.args[0]["M"].split(":")[0]
 
 
-def test_a_subscription_naming_a_template_reads_only_that_templates_fields(pg):
-    """Templates are the platform's named grants per workflow: a subscription that names one is held to it."""
-    a = pg("app_a")
-    r = subscribe_as(a, "tpl-ok", template="lab-values")
-    assert (r["template"], r["tier"]) == ("lab-values", "realtime")
-    # granted to the app, but not to the template
-    assert refused(a, "tpl-wide", template="lab-values", fields=("patient_id", "observation_cd_desc")) == (
-        "TEMPLATE_DENIED"
-    )
-    assert refused(a, "tpl-none", template="no-such-template") == "TEMPLATE_DENIED"
-    assert refused(pg("app_b"), "tpl-other", template="lab-values", fields=("patient_id",)) == "TEMPLATE_DENIED"
-
-
 def test_a_subscription_has_a_tier_realtime_by_default(pg):
     a = pg("app_a")
     assert subscribe_as(a, "tier-default")["tier"] == "realtime"
@@ -276,12 +269,225 @@ def test_a_subscription_has_a_tier_realtime_by_default(pg):
     assert deferred["tier"] == "deferred" and deferred["revision"] == 2, "a tier change is a new revision"
     assert refused(a, "tier-bad", tier="urgent") == "TIER_INVALID"
     listed = {s["name"]: s for s in a.run("SELECT subscription_api.list_subscriptions()")[0][0]["subscriptions"]}
-    assert (listed["tier-default"]["tier"], listed["tier-default"]["template"]) == ("deferred", None)
+    assert (listed["tier-default"]["tier"], listed["tier-default"]["disabledReason"]) == ("deferred", None)
 
 
-def test_apps_see_only_their_own_templates(pg):
-    assert pg("app_b").run("SELECT count(*) FROM subscription_registry.templates")[0][0] == 0
-    assert pg("app_a").run("SELECT name FROM subscription_registry.templates") == [["lab-values"]]
+# -- Register on first contact: the API creates the app's role and row the first time a principal calls --------------
+def register(conn, principal, quota=200):
+    (row,) = conn.run(
+        "SELECT a.app_role, a.app_name, a.service_principal, a.destination_topic, a.eventhubs_credential, "
+        "a.hub, a.max_enabled_rules FROM subscription_api.register(:p, :q) a",
+        p=principal,
+        q=quota,
+    )
+    return dict(zip(["role", "name", "principal", "topic", "credential", "hub", "quota"], row, strict=True))
+
+
+def key_of(principal):
+    return "app_" + hashlib.sha256(principal.lower().encode()).hexdigest()[:16]
+
+
+def forget(owner, *roles):
+    """Undo a registration (tests only; the platform never deletes an app)."""
+    for role in roles:
+        owner.run("DELETE FROM subscription_registry.apps WHERE app_role = :r", r=role)
+        owner.run(f'DROP ROLE IF EXISTS "{role}"')
+
+
+def test_a_principal_is_registered_as_a_nologin_role_in_subscriber_with_no_destination(pg):
+    api, owner = pg("api"), pg()
+    sp = "9D1E2F30-0000-4000-8000-000000000AbC"
+    app = register(api, sp, quota=150)
+    assert app == {"role": key_of(sp), "name": sp.lower(), "principal": sp.lower(), "topic": None, "credential": None,
+                   "hub": "edp_shared", "quota": 150}, "lowercase, no destination yet, the default hub"  # fmt: skip
+    assert owner.run("SELECT rolcanlogin, pg_has_role(rolname, 'subscriber', 'MEMBER') FROM pg_roles "
+                     "WHERE rolname = :r", r=app["role"]) == [[False, True]]  # fmt: skip
+    assert owner.run("SELECT set_option, inherit_option FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid "
+                     "JOIN pg_roles g ON g.oid = m.member WHERE r.rolname = :r AND g.rolname = 'subscription_service'",
+                     r=app["role"]) == [[True, False]], "the service may SET ROLE to it; inherits nothing"  # fmt: skip
+    # The API then acts as the new role in the same transaction (the spike's shape): the trigger and RLS see it.
+    api.run("BEGIN")
+    api.run(f'SET LOCAL ROLE "{app["role"]}"')
+    assert api.run("SELECT app_name FROM subscription_registry.apps") == [[sp.lower()]], "RLS: its own row"
+    api.run("COMMIT")
+    forget(owner, app["role"])
+
+
+def test_registering_again_is_idempotent_keeps_the_hub_and_updates_the_quota(pg):
+    api, owner = pg("api"), pg()
+    sp = "again-sp"
+    first = register(api, sp)
+    owner.run(
+        "UPDATE subscription_registry.apps SET hub = 'bu_demo', destination_topic = 't', "
+        "eventhubs_credential = 'c' WHERE app_role = :r",
+        r=first["role"],
+    )  # the platform assigned a hub
+    again = register(api, sp.upper(), quota=300)
+    assert again == first | {"hub": "bu_demo", "topic": "t", "credential": "c", "quota": 300}
+    assert owner.run("SELECT count(*) FROM subscription_registry.apps WHERE lower(service_principal) = :p",
+                     p=sp)[0][0] == 1  # fmt: skip
+    assert owner.run("SELECT count(*) FROM pg_roles WHERE rolname = :r", r=first["role"])[0][0] == 1
+    assert register(api, "sp-a")["role"] == "app_a", "a platform-seeded app keeps its role"
+    forget(owner, first["role"])
+
+
+def test_concurrent_first_contacts_make_one_role_and_one_row(pg):
+    sp, results, errors = "racing-sp", [], []
+
+    def contact():
+        conn = pg("api")
+        try:
+            results.append(register(conn, sp)["role"])
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(e)
+        finally:
+            conn.close()
+
+    threads = [threading.Thread(target=contact) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors and set(results) == {key_of(sp)} and len(results) == 8
+    owner = pg()
+    assert owner.run("SELECT count(*) FROM subscription_registry.apps WHERE service_principal = :p", p=sp)[0][0] == 1
+    assert owner.run("SELECT count(*) FROM pg_roles WHERE rolname = :r", r=key_of(sp))[0][0] == 1
+    forget(owner, key_of(sp))
+
+
+def test_only_the_service_may_register_and_the_key_is_injective_and_short(pg):
+    for role in ("app_a", "stranger", "hub_sp"):
+        with pytest.raises(pg8000.DatabaseError, match="permission denied"):
+            pg(role).run("SELECT subscription_api.register('x', 1)")
+    principals = ["sp-a", "SP-A", "sp-a ", "a@example.com", "A@EXAMPLE.COM", "x" * 300, "x" * 301, "é", "e"]
+    keys = {p: register(pg("api"), p)["role"] for p in principals}
+    assert keys["sp-a"] == keys["SP-A"] == "app_a" and keys["a@example.com"] == keys["A@EXAMPLE.COM"]
+    assert len({keys[p] for p in principals if p not in ("SP-A", "A@EXAMPLE.COM")}) == 7, "distinct principals"
+    derived = [keys[p] for p in principals if p.lower() != "sp-a"]  # sp-a was seeded by the platform under its own name
+    assert all(len(k) == 20 and k.startswith("app_") for k in derived), "a Postgres name is at most 63 bytes"
+    forget(pg(), *derived)
+
+
+# -- The destination: an app's own topic and credential, part of its first declare ----------------------------------
+def destination(conn, topic, credential):
+    return conn.run("SELECT subscription_api.set_destination(:t, :c)", t=topic, c=credential)[0][0]
+
+
+def test_an_app_sets_its_destination_once_and_may_only_change_it_without_rules(pg):
+    api = pg("api")
+    app = register(api, "dest-sp")
+    with pytest.raises(pg8000.DatabaseError, match="DESTINATION_REQUIRED"):
+        subscribe(as_app(api, app["role"]), "no-dest")  # no topic on file: nothing could be delivered
+    api.run("ROLLBACK")
+    me = as_app(api, app["role"])
+    assert destination(me, "cat.subscribers.dest", "sub_dest_eventhubs") == {
+        "topic": "cat.subscribers.dest", "credential": "sub_dest_eventhubs"}  # fmt: skip
+    assert subscribe(me, "with-dest")["destination"] == "cat.subscribers.dest"
+    api.run("COMMIT")
+    me = as_app(api, app["role"])
+    with pytest.raises(pg8000.DatabaseError, match="DESTINATION_IMMUTABLE"):
+        destination(me, "cat.subscribers.other", "sub_dest_eventhubs")  # enabled rules: the hub writes the topic
+    api.run("ROLLBACK")
+    me = as_app(api, app["role"])
+    destination(me, "cat.subscribers.dest", "sub_dest_eventhubs")  # the same again: fine
+    destination(me, "cat.subscribers.dest", "sub_dest_v2_eventhubs")  # only the app reads with its credential
+    me.run("SELECT subscription_api.unsubscribe('with-dest')")
+    assert destination(me, "cat.subscribers.other", "sub_dest_v2_eventhubs")["topic"] == "cat.subscribers.other"
+    api.run("COMMIT")
+    assert pg().run("SELECT destination_topic, eventhubs_credential FROM subscription_registry.apps "
+                    "WHERE app_role = :r", r=app["role"]) == [["cat.subscribers.other",
+                                                               "sub_dest_v2_eventhubs"]]  # fmt: skip
+    pg().run("DELETE FROM subscription_registry.subscriptions WHERE owner = :r", r=app["role"])
+    forget(pg(), app["role"])
+
+
+def test_a_topic_registered_to_another_app_is_taken(pg):
+    api = pg("api")
+    app = register(api, "taken-sp")
+    me = as_app(api, app["role"])
+    with pytest.raises(pg8000.DatabaseError, match="DESTINATION_TAKEN"):
+        destination(me, "cat.subscribers.app-a", "sub_taken_eventhubs")
+    api.run("ROLLBACK")
+    with pytest.raises(pg8000.DatabaseError, match="DESTINATION_TAKEN"):  # written around the API: validated too
+        pg("app_b").run("UPDATE subscription_registry.apps SET destination_topic = 'cat.subscribers.app-a'")
+    owner = pg()  # the platform may seed a shared topic
+    owner.run("UPDATE subscription_registry.apps SET destination_topic = 'cat.subscribers.app-a' WHERE app_role = :r",
+              r=app["role"])  # fmt: skip
+    forget(owner, app["role"])
+
+
+# -- Revoked access: the API disables the rules it can no longer compile as the caller --------------------------------
+def test_revoking_disables_every_enabled_rule_with_the_reason_and_resubscribing_clears_it(pg):
+    a = pg("app_a")
+    subscribe_as(a, "rev-1")
+    subscribe_as(a, "rev-2", where="value_num > 7")
+    a.run("SELECT subscription_api.unsubscribe('rev-2')")
+    subscribe(a, "rev-elsewhere", source="silver_encounters", query="SELECT patient_id FROM silver_encounters",
+              where=None, fields=["patient_id"])  # fmt: skip
+    assert a.run("SELECT subscription_api.revoke('ACCESS_REVOKED: x', 'silver_orders')")[0][0]["revoked"] == []
+    revoked = a.run("SELECT subscription_api.revoke('ACCESS_REVOKED: INSUFFICIENT_PERMISSIONS', "
+                    "'silver_observations')")[0][0]["revoked"]  # fmt: skip
+    assert "rev-1" in revoked and not {"rev-2", "rev-elsewhere"} & set(revoked), (
+        "per source: already cancelled, or on another source, isn't revoked"
+    )
+    assert {s["name"]: s["enabled"] for s in listing(a)["subscriptions"]}["rev-elsewhere"]
+    a.run("SELECT subscription_api.unsubscribe('rev-elsewhere')")
+    listed = {s["name"]: s for s in listing(a)["subscriptions"]}
+    assert (listed["rev-1"]["enabled"], listed["rev-1"]["disabledReason"]) == (
+        False,
+        "ACCESS_REVOKED: INSUFFICIENT_PERMISSIONS",
+    )
+    assert (listed["rev-2"]["enabled"], listed["rev-2"]["disabledReason"]) == (False, None)
+    back = subscribe_as(a, "rev-1")
+    listed = {s["name"]: s for s in listing(a)["subscriptions"]}
+    assert back["revision"] == 3 and listed["rev-1"]["enabled"] and listed["rev-1"]["disabledReason"] is None
+    a.run("SELECT subscription_api.revoke('ACCESS_REVOKED: x')")
+    assert a.run("SELECT subscription_api.unsubscribe('rev-1')")[0][0]["state"] == "CANCELLING", "cancel clears it"
+    assert {s["name"]: s["disabledReason"] for s in listing(a)["subscriptions"]}["rev-1"] is None
+    subscribe_as(a, "rev-1")
+    with pytest.raises(pg8000.DatabaseError, match="revoked"):  # an enabled rule carries no reason, whoever writes
+        a.run("UPDATE subscription_registry.subscriptions SET disabled_reason = 'x' WHERE name = 'rev-1'")
+
+
+# -- Each app's own quota, under the hub's cap -------------------------------------------------------------------------
+def test_each_app_runs_at_most_its_quota_of_enabled_rules(pg):
+    owner, a, b = pg(), pg("app_a"), pg("app_b")
+    mine = owner.run("SELECT count(*) FROM subscription_registry.subscriptions WHERE owner = 'app_a' AND enabled")[0][0]
+    owner.run("UPDATE subscription_registry.apps SET max_enabled_rules = :q WHERE app_role = 'app_a'", q=mine + 1)
+    try:
+        subscribe_as(a, "quota-1")
+        assert refused(a, "quota-2") == "APP_RULE_LIMIT_REACHED"
+        assert subscribe_as(a, "quota-1", where="value_num > 9")["revision"] == 2, "a change isn't a new rule"
+        assert subscribe_as(a, "quota-1", tier="deferred")["revision"] == 3, "nor is a tier change, for the app"
+        assert subscribe_as(b, "quota-b")["state"] == "ACCEPTED", "another app's quota"
+        a.run("SELECT subscription_api.unsubscribe('quota-1')")
+        assert subscribe_as(a, "quota-2")["state"] == "ACCEPTED", "cancelling frees a slot"
+        assert refused(a, "quota-1") == "APP_RULE_LIMIT_REACHED", "re-enabling takes one"
+        message = pg8000.DatabaseError
+        with pytest.raises(message) as e:
+            subscribe_as(a, "quota-1")
+        assert "app-a runs at most" in e.value.args[0]["M"] and str(mine + 1) in e.value.args[0]["M"]
+    finally:
+        owner.run("UPDATE subscription_registry.apps SET max_enabled_rules = 200 WHERE app_role = 'app_a'")
+        a.run("SELECT subscription_api.unsubscribe('quota-2')")
+    assert owner.run(
+        "SELECT column_default FROM information_schema.columns WHERE table_schema = "
+        "'subscription_registry' AND table_name = 'apps' AND column_name = 'max_enabled_rules'"
+    ) == [["200"]]
+
+
+def test_the_service_has_its_own_grants_and_apps_have_no_grant_columns(pg):
+    """The service inherits nothing from the app roles (INHERIT FALSE): what it needs, it is granted itself. The
+    registry keeps no per-app grant: Unity Catalog decides what a caller reads."""
+    api = pg("api")
+    assert api.run("SELECT count(*) FROM subscription_registry.apps")[0][0] >= 3
+    columns = {r[0] for r in pg().run("SELECT column_name FROM information_schema.columns WHERE table_schema = "
+                                      "'subscription_registry' AND table_name = 'apps'")}  # fmt: skip
+    assert not columns & {"allowed_sources", "allowed_fields"} and {"max_enabled_rules", "destination_topic"} <= columns
+    assert pg().run("SELECT to_regclass('subscription_registry.templates')") == [[None]]
+    assert pg().run("SELECT is_nullable FROM information_schema.columns WHERE table_schema = 'subscription_registry' "
+                    "AND table_name = 'apps' AND column_name IN ('destination_topic', 'eventhubs_credential')") == [
+                        ["YES"], ["YES"]], "an app registers before it has a destination"  # fmt: skip
 
 
 def test_hub_progress_records_a_restarted_hubs_batches_per_hub(pg):
@@ -351,7 +557,6 @@ def test_a_team_hubs_identity_reads_only_its_apps_realtime_rules(pg):
     assert "team-rt" in names and "team-deferred" not in names, "its apps' deferred rules run on the shared hub"
     assert hub.run("SELECT app_role FROM subscription_registry.apps") == [["app_c"]]
     assert hub.run("SELECT name FROM subscription_registry.hubs") == [["bu_demo"]]
-    assert hub.run("SELECT count(*) FROM subscription_registry.templates")[0][0] == 0
     with pytest.raises(pg8000.DatabaseError, match="permission denied"):
         hub.run("UPDATE subscription_registry.subscriptions SET enabled = false")
     with pytest.raises(pg8000.DatabaseError, match="permission denied"):
@@ -508,10 +713,75 @@ def test_the_registry_migrates_from_before_hubs(pg):
         ["edp_shared", "realtime", "silver_observations", 500],
     ]
     assert old.run("SELECT DISTINCT hub, state FROM subscription_registry.status") == [["edp_shared", "ACTIVE"]]
-    assert old.run("SELECT hub FROM subscription_registry.apps") == [["edp_shared"]]
+    assert old.run("SELECT hub, max_enabled_rules FROM subscription_registry.apps") == [["edp_shared", 200]]
     assert old.run("SELECT to_regclass('subscription_registry.limits')") == [[None]], "the cap lives on hubs now"
     states = {s["name"]: s["state"] for s in listing(app)["subscriptions"]}
     assert states == {"old-rt": "ACTIVE", "old-deferred": "ACTIVE"}, "verdicts survive the upgrade"
     app.close()
     old.close()
     owner.run("DROP DATABASE before_hubs")
+
+
+def test_the_registry_migrates_from_platform_onboarded_apps(pg):
+    """A registry whose apps the platform onboarded (allowed_sources, allowed_fields, templates; a destination on
+    every row) upgrades in place: the grants go (Unity Catalog decides), the rules and their verdicts stay, each app
+    gets the default quota, and new principals register themselves beside the old apps."""
+    owner = pg()
+    owner.run("DROP DATABASE IF EXISTS before_groups")
+    owner.run("CREATE DATABASE before_groups")
+    old = pg(database="before_groups")
+    old.run((ROOT / "tests/fixtures/registry_before_groups.sql").read_text())
+    old.run("CREATE ROLE api_old LOGIN IN ROLE subscription_service")
+    old.run("CREATE ROLE app_old LOGIN IN ROLE subscriber")
+    old.run("GRANT app_old TO subscription_service")
+    old.run(
+        "INSERT INTO subscription_registry.apps (app_role, app_name, destination_topic, allowed_sources, "
+        "allowed_fields, service_principal, eventhubs_credential) VALUES ('app_old', 'old-app', 'cat.subscribers.old', "
+        "'{silver_observations}', '{patient_id,value_num}', 'sp-old', 'sub_old_eventhubs')"
+    )
+    old.run("INSERT INTO subscription_registry.templates (app_role, name, sources, fields) "
+            "VALUES ('app_old', 'labs', '{silver_observations}', '{patient_id}')")  # fmt: skip
+    app = pg("app_old", database="before_groups")
+    plain = subscribe(
+        app, "plain", query="SELECT patient_id FROM silver_observations", where=None, fields=["patient_id"]
+    )
+    templated = app.run(
+        "SELECT subscription_api.subscribe('templated', 'silver_observations', "
+        "'SELECT patient_id FROM silver_observations', NULL, '{patient_id}', 'labs', 'deferred')"
+    )[0][0]
+    for s in (plain, templated):
+        old.run("INSERT INTO subscription_registry.status (subscription_id, hub, revision, state) "
+                "VALUES (CAST(:s AS uuid), 'edp_shared', 1, 'ACTIVE')", s=s["subscriptionId"])  # fmt: skip
+
+    for _ in range(2):  # and again: a migrated registry is idempotent too
+        old.run(SQL)
+    columns = {r[0] for r in old.run("SELECT column_name FROM information_schema.columns WHERE table_schema = "
+                                     "'subscription_registry' AND table_name = 'apps'")}  # fmt: skip
+    assert not columns & {"allowed_sources", "allowed_fields"} and "max_enabled_rules" in columns
+    assert old.run("SELECT to_regclass('subscription_registry.templates')") == [[None]]
+    assert old.run("SELECT app_role, destination_topic, eventhubs_credential, hub, max_enabled_rules "
+                   "FROM subscription_registry.apps") == [["app_old", "cat.subscribers.old", "sub_old_eventhubs",
+                                                            "edp_shared", 200]]  # fmt: skip
+    listed = {s["name"]: s for s in listing(app)["subscriptions"]}
+    assert {n: (s["state"], s["tier"], s["disabledReason"]) for n, s in listed.items()} == {
+        "plain": ("ACTIVE", "realtime", None),
+        "templated": ("ACTIVE", "deferred", None),
+    }, "rules and verdicts stay"
+    assert "template" not in listed["plain"]
+    assert old.run("SELECT template FROM subscription_monitor.subscriptions WHERE subscription = 'plain'") == [
+        [None]
+    ], "the monitor view keeps its columns (dashboards read them by name)"
+    api = pg("api_old", database="before_groups")
+    new = register(api, "sp-new")
+    assert new["role"] == key_of("sp-new") and new["topic"] is None
+    assert register(api, "SP-OLD")["role"] == "app_old", "the old app keeps its role and destination"
+    api.run("BEGIN")
+    api.run('SET LOCAL ROLE "app_old"')
+    assert (
+        subscribe(api, "after", query="SELECT units FROM silver_observations", where=None, fields=["units"])["state"]
+        == "ACCEPTED"
+    ), "a column the old grant lacked: Unity Catalog's call now"
+    api.run("COMMIT")
+    for conn in (app, api, old):
+        conn.close()
+    owner.run("DROP DATABASE before_groups")

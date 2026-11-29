@@ -101,9 +101,29 @@ def test_registering_a_table_source_is_undone_by_a_reset(table):
     assert subscriptions.SOURCES == subscriptions.SILVER and not subscriptions.TABLES
 
 
+TABLES = {EPIC: "cat.epic.epic_realtime"}  # what HL7_SOURCE_TABLES / hl7.subscriptions.tables name
+
+
 def rule(sql, sid, name, topic="cat.subscribers.app-a"):
-    r = parse(sql, {EPIC}, "cat.sub_app_a")
+    r = parse(sql, {EPIC}, TABLES)
     return subscriptions.Rule(sid, name, 1, r.source, r.where, list(r.fields), topic, frozenset(FIELDS))
+
+
+def test_a_rule_names_its_table_bare_or_by_its_configured_full_name():
+    """The API compiles as the caller against the real table, so a rule may say FROM epic_realtime or
+    FROM cat.epic.epic_realtime (as configured, case aside), and nothing else: another catalog or schema isn't the hub's
+    source, and a two-part name would depend on the caller's current catalog."""
+    from subscription_api.rules import RuleError, tables_in
+
+    for name in ("epic_realtime", "cat.epic.epic_realtime", "CAT.Epic.EPIC_REALTIME"):
+        assert parse(f"SELECT patient_id FROM {name}", {EPIC}, TABLES).query == "SELECT patient_id FROM epic_realtime"
+    for name in ("other.epic.epic_realtime", "cat.other.epic_realtime", "epic.epic_realtime", "cat.epic.other"):
+        with pytest.raises(RuleError, match="SQL_NOT_ALLOWED"):
+            parse(f"SELECT patient_id FROM {name}", {EPIC}, TABLES)
+    silver = tables_in("cat.hl7_realtime", {"silver_observations"})  # silver mode: every source in one schema
+    assert silver == {"silver_observations": "cat.hl7_realtime.silver_observations"}
+    assert parse("SELECT patient_id FROM cat.hl7_realtime.silver_observations", {"silver_observations"},
+                 "cat.hl7_realtime").source == "silver_observations"  # fmt: skip
 
 
 def reference(batch, rules):
@@ -133,39 +153,30 @@ def test_the_driver_and_the_expression_path_send_identical_notifications_for_a_t
 
 
 # -- the hub engine on a table source: rules registered by apps, decided, bound, and published per app ----------------
-@pytest.fixture(scope="module")
-def granted(pg):
-    """app-a and app-b may subscribe to epic_realtime (onboarding grants a table source like a silver one)."""
-    owner = pg()
-    owner.run("UPDATE subscription_registry.apps SET allowed_sources = allowed_sources || CAST(:s AS text), "
-              "allowed_fields = CAST(:f AS text[]) WHERE app_role IN ('app_a', 'app_b')", s=EPIC, f=FIELDS)  # fmt: skip
-    owner.close()
-    return pg
-
-
 def subscribe(pg, role, name, sql):
-    r = parse(sql, {EPIC}, f"cat.sub_{role}")
+    """As the API does once Databricks compiled the rule as the app: no grant to check here, the registry has none."""
+    r = parse(sql, {EPIC}, TABLES)
     conn = pg(role)
-    sid = conn.run("SELECT subscription_api.subscribe(:n, :s, :q, :w, CAST(:f AS text[]), NULL, 'realtime')",
+    sid = conn.run("SELECT subscription_api.subscribe(:n, :s, :q, :w, CAST(:f AS text[]), 'realtime')",
                    n=name, s=r.source, q=r.query, w=r.where, f=list(r.fields))[0][0]["subscriptionId"]  # fmt: skip
     conn.close()
     return sid
 
 
-def test_a_table_sources_batch_through_the_hub_gives_the_oracles_bytes_per_app(granted, batch):
+def test_a_table_sources_batch_through_the_hub_gives_the_oracles_bytes_per_app(pg, batch):
     from subscription_api.app import Notification
 
     for i, (sql, name) in enumerate(RULES):
-        subscribe(granted, "app_a" if i % 2 == 0 else "app_b", name, sql)
+        subscribe(pg, "app_a" if i % 2 == 0 else "app_b", name, sql)
     produced = []
-    hub = Engine(Registry(Pool(lambda: granted("owner"), 2), "edp_shared", "realtime", sources=[EPIC]),
+    hub = Engine(Registry(Pool(lambda: pg("owner"), 2), "edp_shared", "realtime", sources=[EPIC]),
                  lambda app: FakeProducer(app, produced, set()), chunk=2, lock_wait_s=0.3, warm=False)  # fmt: skip
     try:
         stats = hub.process(batch, 1, EPIC, "q-table")
         assert hub.sets[EPIC].matcher.entries and hub.sets[EPIC].expressions, "both paths in play"
     finally:
         hub.close()
-    reg = Registry(Pool(lambda: granted("owner"), 1), "edp_shared", "realtime", sources=[EPIC])
+    reg = Registry(Pool(lambda: pg("owner"), 1), "edp_shared", "realtime", sources=[EPIC])
     rules = [r.rule for r in reg.refresh()[0] if r.enabled]
     reg.close()
     assert sorted(produced) == reference(batch, rules) and stats["delivered"] == len(produced) == 8
@@ -173,7 +184,7 @@ def test_a_table_sources_batch_through_the_hub_gives_the_oracles_bytes_per_app(g
     for _, _, value in produced:
         assert set(json.loads(value)) == set(Notification.model_fields)
         assert Notification.model_validate(json.loads(value)).source == EPIC
-    owner = granted()
+    owner = pg()
     assert owner.run("SELECT hub, tier, batch_id FROM subscription_registry.hub_heartbeat WHERE source = :s",
                      s=EPIC) == [["edp_shared", "realtime", 1]]  # fmt: skip
     owner.close()

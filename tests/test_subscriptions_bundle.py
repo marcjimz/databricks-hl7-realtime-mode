@@ -56,17 +56,19 @@ def test_the_bundle_has_no_environment_of_its_own():
     for key in ("catalog", "eh_namespace", "eh_service_credential"):
         assert "default" not in v[key], f"{key}: environment-specific, set per target"
     assert v["subscription_hub"]["default"] == "edp_shared"
-    assert v["registry_catalog"]["default"] == "", "empty: don't register the registry in Unity Catalog"
     assert v["warehouse_id"]["lookup"] == {"warehouse": "${var.warehouse}"}
-    for key in ("subscriber_apps", "subscriber_templates", "subscriber_hubs"):
-        assert v[key]["type"] == "complex" and v[key]["default"] == {}
+    assert v["subscriber_hubs"]["type"] == "complex" and v["subscriber_hubs"]["default"] == {}
+    assert not {"subscriber_apps", "subscriber_templates", "registry_catalog"} & set(v), (
+        "nothing per app: apps register themselves and Unity Catalog decides what they read"
+    )
 
 
 # Settings the platform documents in the root databricks.yml: the same defaults here, so both deploy the same hub.
 SAME_DEFAULTS = [
     "registry_project", "registry_endpoint", "registry_database", "subscription_api_app", "app_min_instances",
-    "app_max_instances", "subscription_hub", "hub_rules_per_projection", "hub_max_records_per_batch",
-    "hub_trigger_interval_seconds", "hub_deferred_interval_seconds", "hub_registry_connections", "hub_on_failure",
+    "app_max_instances", "subscriber_group", "app_viewers", "app_rule_quota", "app_recheck_seconds",
+    "subscription_hub", "hub_rules_per_projection", "hub_max_records_per_batch", "hub_trigger_interval_seconds",
+    "hub_deferred_interval_seconds", "hub_registry_connections", "hub_on_failure",
 ]  # fmt: skip
 
 
@@ -86,8 +88,12 @@ def test_environments_stay_out_of_git_and_the_example_doesnt():
 
 
 EXAMPLE = _yaml(BUNDLE / "target.example.yml")
+# The example target and the registry bootstrap still carry per-app onboarding; these pass once they don't.
+UNTIL_C = pytest.mark.xfail(strict=True, reason="until target.example.yml and infra/registry.py drop per-app "
+                            "onboarding (workstream C)")  # fmt: skip
 
 
+@UNTIL_C
 def test_the_example_sets_everything_a_deployer_sets():
     ((name, target),) = EXAMPLE["targets"].items()
     declared = _yaml(BUNDLE / "databricks.yml")["variables"]
@@ -96,21 +102,19 @@ def test_the_example_sets_everything_a_deployer_sets():
         "catalog", "hub_schema", "subscription_tables", "subscription_table_partition", "subscription_table_offset",
         "subscription_table_ts", "subscription_table_max_files", "eh_namespace", "eh_service_credential",
         "registry_project", "subscription_api_app", "warehouse", "app_min_instances", "app_max_instances",
-        "subscriber_apps",
+        "subscriber_group",
     }  # fmt: skip
     assert required | deployer <= set(target["variables"])
-    assert set(target["variables"]) <= set(declared)
+    assert set(target["variables"]) <= set(declared), "nothing per app (no subscriber_apps): apps register themselves"
     assert re.fullmatch(r"https://adb-<workspace-id>\.<n>\.azuredatabricks\.net", target["workspace"]["host"])
-    (app,) = target["variables"]["subscriber_apps"].values()
-    assert {"principal", "topic", "eventhubs_credential", "sources", "fields", "templates", "subscription_hub"} <= set(
-        app
-    )
 
 
+@UNTIL_C
 def test_the_example_holds_placeholders_only():
     text = (BUNDLE / "target.example.yml").read_text()
-    assert not re.search(r"adb-\d+", text) and "@databricks.com" not in text
-    assert re.search(r"principal: you@example\.com", text)
+    assert not re.search(r"adb-\d+", text) and "@databricks.com" not in text and "@example.com" not in text, (
+        "no principal appears: nobody is onboarded by the platform"
+    )
 
 
 def _example_bundle(tmp_path: Path, host: str | None = None) -> Path:
@@ -128,6 +132,7 @@ def _example_bundle(tmp_path: Path, host: str | None = None) -> Path:
     return bundle
 
 
+@UNTIL_C
 def test_the_example_resolves(registry, tmp_path):
     config = registry.Config.from_target("test", _example_bundle(tmp_path))
     assert config.target == "test" and config.catalog == "<catalog>" and config.hub_schema == "hl7_subscriptions"
@@ -135,9 +140,8 @@ def test_the_example_resolves(registry, tmp_path):
     assert config.api_app == "hl7-subscriptions-test" and config.warehouse == "<SQL warehouse name>"
     assert config.endpoint == "projects/hl7-subscriptions/branches/production/endpoints/primary"
     assert config.hub_credential == "<UC service credential>", "edp_shared writes the apps' topics with it"
-    assert config.registry_catalog == "" and config.hubs == {}
-    assert config.apps["notebook-test"]["principal"] == "you@example.com"
-    assert config.apps["notebook-test"]["sources"] == ["epic_realtime"]
+    assert config.hubs == {}
+    assert not hasattr(config, "apps"), "the registry bootstrap onboards no app: they register themselves"
 
 
 def test_the_loader_resolves_the_example_as_the_databricks_cli_does(registry, tmp_path):

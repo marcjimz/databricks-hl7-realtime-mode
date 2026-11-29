@@ -1,5 +1,9 @@
 # The Subscription API: the one way apps register subscriptions (src/subscription_api). A Databricks App with its own
-# service principal; subscriber apps call it with their SP's OAuth token and get CAN_USE from `make registry`.
+# service principal, which compiles nothing itself: `user_api_scopes: [sql]` makes the Apps proxy forward each caller's
+# own token, and the API runs DESCRIBE QUERY as the caller, so an app can subscribe to exactly what its own Unity Catalog
+# grants let it read. Self-service: every workspace user may open it (CAN_USE to `app_viewers`; the OpenAPI page is the
+# guide), a caller is registered on its first call, and its first declare names its destination. The App's identity
+# needs no grant on any table or service credential.
 # Horizontal scaling: a fixed instance count (load-based autoscaling isn't enabled for this workspace; when it is, set
 # app_min_instances < app_max_instances). The app is stateless, so any instance serves any call.
 resources:
@@ -11,11 +15,17 @@ resources:
       compute_size: MEDIUM
       compute_min_instances: ${var.app_min_instances}
       compute_max_instances: ${var.app_max_instances}
+      user_api_scopes: [sql]  # the caller's token, forwarded: rules compile as the caller (never as this App)
+      permissions:
+        - group_name: ${var.app_viewers}
+          level: CAN_USE
       config:
         command: ["python", "app.py"]
         env:
           - name: HL7_CATALOG
             value: ${var.catalog}
+          - name: HL7_SCHEMA  # the silver tables' schema: what rules compile against when HL7_SOURCE_TABLES is empty
+            value: ${var.schema}
           - name: HL7_EVENTHUBS_NAMESPACE
             value: ${var.eh_namespace}
           - name: HL7_REGISTRY_ENDPOINT
@@ -26,6 +36,12 @@ resources:
             value: ${var.hub_deferred_interval_seconds}
           - name: HL7_SOURCE_TABLES  # the Delta tables the hub reads instead of the silver topics (empty: silver)
             value: ${var.subscription_tables}
+          - name: HL7_SUBSCRIBER_GROUP  # named in the guide: the group that holds SELECT on the sources
+            value: ${var.subscriber_group}
+          - name: HL7_APP_RULE_QUOTA  # enabled rules per app, under the hub's cap
+            value: ${var.app_rule_quota}
+          - name: HL7_RECHECK_SECONDS  # how often a caller's access to its sources is compiled again
+            value: ${var.app_recheck_seconds}
           - name: DATABRICKS_WAREHOUSE_ID
             value_from: sql-warehouse
       resources:

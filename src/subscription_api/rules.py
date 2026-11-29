@@ -1,12 +1,12 @@
 """A subscription rule is Databricks SQL in one shape: SELECT <columns> FROM <one source> [WHERE <condition>], a source
 being a silver entity topic or, where the hub reads Delta tables instead, one of those tables (source_tables).
 
-Databricks compiles the SQL against the app's own views (the API runs DESCRIBE QUERY), so a misspelled or ungranted
-column, a wrong source, or a syntax error comes back as Databricks' own error. This module is the only rule logic of our
-own: the hub evaluates the WHERE with its own permissions, so the rule must be one filter over one record. No joins,
-subqueries, CTEs, set operations, aggregation, sorting, parameters, or functions that reach outside the record (network,
-secrets, JVM, AI, UDFs). Everything else is a Databricks built-in, with Databricks semantics: the same SQL in the SQL
-editor returns the rows the hub delivers.
+Databricks compiles the SQL as the app, against the real table (the API runs DESCRIBE QUERY with the caller's token), so
+a misspelled column, a table the app may not read, a wrong source, or a syntax error comes back as Databricks' own
+error. This module is the only rule logic of our own: the hub evaluates the WHERE with its own permissions, so the rule
+must be one filter over one record. No joins, subqueries, CTEs, set operations, aggregation, sorting, parameters, or
+functions that reach outside the record (network, secrets, JVM, AI, UDFs). Everything else is a Databricks built-in,
+with Databricks semantics: the same SQL in the SQL editor returns the rows the hub delivers.
 """
 
 from dataclasses import dataclass
@@ -88,9 +88,18 @@ def _check_functions(node: exp.Expression):
                 _refuse(f"{name}()")
 
 
-def parse(sql: str, sources: set[str], schema: str) -> Rule:
-    """The rule in `sql`, for an app whose views live in `schema` (<catalog>.sub_<app>). Raises RuleError:
-    SQL_NOT_ALLOWED for a shape we won't run, PARSE when sqlglot can't parse it (ask Databricks for the real error)."""
+def tables_in(schema: str, sources: set[str]) -> dict[str, str]:
+    """Every source as a table of one `<catalog>.<schema>` (the silver tables of the platform's schema)."""
+    return {s: f"{schema}.{s}" for s in sources}
+
+
+def parse(sql: str, sources: set[str], tables: dict[str, str] | str) -> Rule:
+    """The rule in `sql`. `tables` says where the sources live, so a rule may name its source bare or by that full name
+    and nothing else: source -> <catalog>.<schema>.<table> (source_tables), or one <catalog>.<schema> every source is in
+    (tables_in). Raises RuleError: SQL_NOT_ALLOWED for a shape we won't run, PARSE when sqlglot can't parse it (ask
+    Databricks for the real error)."""
+    if isinstance(tables, str):
+        tables = tables_in(tables, sources)
     if len(sql) > MAX_SQL:
         _refuse(f"a rule longer than {MAX_SQL:,} characters")
     try:
@@ -111,17 +120,17 @@ def parse(sql: str, sources: set[str], schema: str) -> Rule:
                 _refuse(what)
     _check_functions(q)
 
-    tables = list(q.find_all(exp.Table))
-    if len(tables) != 1 or not isinstance(tables[0].this, exp.Identifier) or tables[0].args.get("joins"):
+    named = list(q.find_all(exp.Table))
+    if len(named) != 1 or not isinstance(named[0].this, exp.Identifier) or named[0].args.get("joins"):
         _refuse("anything but one source table")
-    table = tables[0]
+    table = named[0]
     if table.args.get("version"):
         _refuse("time travel (the hub evaluates the live stream)")
-    qualifier = ".".join(p for p in (table.catalog, table.db) if p)
-    if qualifier and qualifier != schema:
-        _refuse(f"{table.sql(dialect=DIALECT)}: only your own views ({schema}.<source>)")
     if table.name not in sources:
         _refuse(f"{table.name}: not a subscription source ({', '.join(sorted(sources))})")
+    qualifier = ".".join(p for p in (table.catalog, table.db) if p)
+    if qualifier and f"{qualifier}.{table.name}" != tables.get(table.name, "").lower():
+        _refuse(f"{table.sql(dialect=DIALECT)}: the source {table.name} is {tables.get(table.name, table.name)}")
 
     fields = []
     for e in q.expressions:
@@ -146,6 +155,11 @@ def columns(condition: str | None) -> set[str]:
     if not condition:
         return set()
     return {c.name for c in sqlglot.parse_one(condition, read=DIALECT).find_all(exp.Column)}
+
+
+def query_columns(query: str) -> set[str]:
+    """Every column a canonical rule reads, selected or filtered on (the API's re-check compiles exactly these)."""
+    return {c.name for c in sqlglot.parse_one(query, read=DIALECT).find_all(exp.Column)}
 
 
 def check_condition(condition: str | None, granted: set[str]) -> str | None:

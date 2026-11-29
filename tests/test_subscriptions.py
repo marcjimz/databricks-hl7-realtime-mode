@@ -151,6 +151,19 @@ def test_notification_ids_are_stable_per_revision_and_source_record(observations
     assert ids(2) != ids(1)
 
 
+def test_a_rule_without_a_grant_is_held_to_its_sources_columns(observations):
+    """The registry keeps no per-app grant (Unity Catalog decided what the app reads when the API compiled its rule as
+    the app), so the hub holds a rule to its source's columns: anything else was written around the API."""
+    bare = rule("SELECT patient_id, units FROM silver_observations WHERE value_num > 1", granted=None)
+    assert bare.granted is None
+    (held,), failed = subscriptions.runnable([bare])
+    assert held.granted == frozenset(f.name for f in silver.OBSERVATION_SCHEMA) and not failed
+    assert sorted(n["payload"]["patient_id"] for n in delivered(observations, [bare])) == ["P1", "P2", "P3"]
+    elsewhere = Rule("u", "u", 1, "silver_nowhere", "value_num > 1", ["patient_id"], "t")  # not a source the hub knows
+    good, failed = subscriptions.runnable([elsewhere])
+    assert good == [] and failed["u"].startswith("FIELDS_DENIED")
+
+
 def test_the_hub_rechecks_each_rule_before_running_it(observations):
     ok = rule("SELECT patient_id FROM silver_observations WHERE value_num > 1")
     granted = frozenset({"patient_id", "value_num"})
