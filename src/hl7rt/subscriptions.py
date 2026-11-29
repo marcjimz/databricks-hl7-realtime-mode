@@ -274,11 +274,21 @@ def notifications(records: DataFrame, source: str, rules: "list[Rule] | Compiled
 
 def failing(records: DataFrame, rules: list[Rule]) -> dict[str, str]:
     """After a batch failed: which rules fail on this batch's records, with Spark's error (subscription id -> message).
-    Evaluates each rule over every record, so only when a batch failed."""
-    errors = {}
-    for r in rules:
+    One Spark job evaluates a set of rules at once (a count per condition); a set that raises is split in two until the
+    culprit stands alone: about 2 log2(N) jobs per failing rule, where one job per rule took a batch 39 s with 160
+    expression rules and held every app's deliveries behind it (dev, 2026-11-29). Only called when a batch failed."""
+    errors: dict[str, str] = {}
+
+    def probe(subset: list[Rule]):
         try:
-            records.select(F.count(F.when(_condition(r), 1))).collect()
-        except Exception as e:  # noqa: BLE001 - Spark's error is the answer
-            errors[r.subscription_id] = str(e).strip().splitlines()[0][:1000]
+            records.select(*[F.count(F.when(_condition(r), 1)).alias(f"c{i}") for i, r in enumerate(subset)]).collect()
+        except Exception as e:  # noqa: BLE001 - Spark's error is the answer, once we know whose it is
+            if len(subset) == 1:
+                errors[subset[0].subscription_id] = str(e).strip().splitlines()[0][:1000]
+            else:
+                probe(subset[: len(subset) // 2])
+                probe(subset[len(subset) // 2 :])
+
+    if rules:
+        probe(list(rules))
     return errors

@@ -779,14 +779,15 @@ def run(a):
         for t in threads:
             t.join(30)
             result[t.name] = getattr(t, "consumed", None) if t.name == "slow-consumer" else getattr(t, "edits", None)
+        wh = Warehouse(w, env["warehouse"])
+        for k in ("pre", "injection"):  # measured before anything heals: FAILED rules and parked rows are still there
+            result[k] = measure(env, reg, wh, *win[k])
         if "bad-rule" in inject:
             reg.cancel(apps[BAD]["role"], [rule_name(BAD, 99)])
         if "dead-topic" in inject:
             az.create(BROKEN_HUB)
         wait_until(win["recovery"][1], "recovery")
-        wh = Warehouse(w, env["warehouse"])
-        for k, (f, t) in win.items():
-            result[k] = measure(env, reg, wh, f, t)
+        result["recovery"] = measure(env, reg, wh, *win["recovery"])
     finally:
         stop.set()
         reg.close()

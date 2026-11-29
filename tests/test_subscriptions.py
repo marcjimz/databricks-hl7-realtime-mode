@@ -198,6 +198,23 @@ def test_a_rule_that_fails_at_runtime_is_found_alone(spark, observations):
     assert len(delivered(observations, [good])) == 3
 
 
+def test_a_failing_rule_among_many_is_found_in_a_few_jobs_not_one_per_rule(spark, observations, monkeypatch):
+    """160 expression rules once cost a batch 39 s of culprit search, one Spark job per rule, with every app's
+    deliveries waiting behind it (dev, 2026-11-29). Bisection: about 2 log2(N) jobs."""
+    from pyspark.sql import DataFrame
+
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    rules = [rule(f"SELECT patient_id FROM silver_observations WHERE value_num > {i}", sid=f"ok{i}") for i in range(63)]
+    rules.insert(41, rule("SELECT patient_id FROM silver_observations WHERE units > 1", sid="bad"))
+    jobs, collect = [], DataFrame.collect
+    monkeypatch.setattr(DataFrame, "collect", lambda self: jobs.append(1) or collect(self))
+    records = subscriptions.events(observations, "silver_observations")
+
+    errors = subscriptions.failing(records, rules)
+    assert list(errors) == ["bad"] and "CAST" in errors["bad"].upper()
+    assert len(jobs) <= 1 + 2 * 6, f"{len(jobs)} jobs for 64 rules"
+
+
 def test_no_rules_means_no_output(observations):
     assert subscriptions.notifications(subscriptions.events(observations, "silver_observations"), "silver_observations",
                                        []) is None  # fmt: skip
