@@ -42,9 +42,8 @@ variables:
 
   # Your data: the Delta streaming tables apps subscribe to (each is a source, named by its table)
   subscription_tables:
-    description: Delta tables apps may subscribe to, a comma list of <catalog>.<schema>.<table>; the source is <table>.
-      Empty, the hub reads the platform's silver topics instead.
-    default: ""
+    description: Delta tables apps may subscribe to, a comma list of <catalog>.<schema>.<table>; the source is <table>. `silver` (the default) means none, so the hub reads the silver topics.
+    default: silver
   subscription_table_partition:
     description: SQL expression over a table source's columns (or Delta _metadata) giving each row's partition, an int.
     default: "0"

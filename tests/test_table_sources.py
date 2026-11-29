@@ -188,3 +188,14 @@ def test_a_table_sources_batch_through_the_hub_gives_the_oracles_bytes_per_app(p
     assert owner.run("SELECT hub, tier, batch_id FROM subscription_registry.hub_heartbeat WHERE source = :s",
                      s=EPIC) == [["edp_shared", "realtime", 1]]  # fmt: skip
     owner.close()
+
+
+def test_the_word_silver_means_no_table_sources():
+    """A Databricks App refuses an env var with an empty value, so the bundles default subscription_tables to the word
+    `silver`; the hub and the API both read it as "none: the silver sources"."""
+    from subscription_api import rules
+
+    assert rules.source_tables("silver") == {} and rules.source_tables(" Silver ") == {}
+    assert rules.source_tables("") == {}
+    assert rules.sources("silver") == rules.SOURCES
+    assert subscriptions.table_sources("silver") == {}

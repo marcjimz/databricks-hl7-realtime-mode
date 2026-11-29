@@ -135,7 +135,7 @@ def test_every_hub_can_read_delta_tables_instead_of_the_silver_topics():
     for var in TABLE_KEYS.values():
         assert root[var] == team[var], f"{var}: the same default and description in both bundles"
     assert {var: root[var]["default"] for var in TABLE_KEYS.values()} == {
-        "subscription_tables": "",  # the silver topics, as before
+        "subscription_tables": "silver",  # the silver topics, as before
         "subscription_table_partition": "0",
         "subscription_table_offset": "xxhash64(msg_id)",
         "subscription_table_ts": "_ingested_at",

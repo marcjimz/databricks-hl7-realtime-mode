@@ -37,11 +37,18 @@ NOT_ALLOWED = {
 }  # fmt: skip
 
 
+SILVER_SPEC = "silver"  # the sources setting that means "the silver sources, not Delta tables"
+
+
 def source_tables(spec: str) -> dict[str, str]:
     """The Delta tables a deployment subscribes over instead of the silver topics (a comma list of
     <catalog>.<schema>.<table>: the hub's hl7.subscriptions.tables, the API's HL7_SOURCE_TABLES), as source name ->
-    table. A source is named after its table, lowercase as Databricks compares identifiers: rules say FROM <table>."""
+    table. A source is named after its table, lowercase as Databricks compares identifiers: rules say FROM <table>.
+    Empty, or the word `silver`, means none: the silver sources (a Databricks App refuses an empty env value, so the
+    bundles' default is the word)."""
     out: dict[str, str] = {}
+    if spec.strip().lower() == SILVER_SPEC:
+        return out
     for table in (t.strip() for t in spec.split(",")):
         if not table:
             continue

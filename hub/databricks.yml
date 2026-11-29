@@ -100,8 +100,8 @@ variables:
   # Subscribing over Delta tables (e.g. an existing streaming table) instead of the silver topics: set them as the
   # platform does (databricks.yml), whose Subscription API accepts rules over the same list (FROM <table>).
   subscription_tables:
-    description: Delta tables the subscription hub reads instead of the silver topics (comma list of <catalog>.<schema>.<table>). Empty means the silver topics.
-    default: ""
+    description: Delta tables the subscription hub reads instead of the silver topics (comma list of <catalog>.<schema>.<table>). `silver` (the default) means none, so the hub reads the silver topics.
+    default: silver
   subscription_table_partition:
     description: SQL expression over a table source's columns (or Delta _metadata) giving each row's partition, an int.
     default: "0"
