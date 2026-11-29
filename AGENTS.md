@@ -348,8 +348,13 @@ docs/                 integration.md + api/openapi.json (the contract), examples
     notification IDs (`bindings`, keyed by hub, lane, app, source, query ID, and batch ID). A retry (a failed attempt,
     or a restart before the commit) decides from its binding, with the revisions as they ran (`revisions`: the registry
     rewrites a revision's SQL in place), not the latest rules (two-app benchmark: 20 of 20 retries matched, though rules had changed).
-  - **Deliver per app** (`hl7rt.delivery`): a producer per app, warmed when the app first has a placed rule. A batch
-    waits for an app **only while it makes progress**: `PARK_S` (2 s) without an ack from it parks what's left, so a
+  - **Deliver per app** (`hl7rt.delivery`): a producer per app, warmed when the app first has a placed rule, and
+    **dropped (flushed) when the app's destination changes or its last placed rule goes** (`Engine._retire`): a producer
+    that had written to a since-deleted topic kept it in its librdkafka cache and churned its connection about once a
+    batch for hours (Event Hubs' ConnectionsOpened went from ~60 to ~3,000 per 5 min; dev, 2026-11-29), stalling acks
+    past `PARK_S` and putting retried requests on the topics twice. Producers are **idempotent**
+    (`enable.idempotence`, which Event Hubs supports), so a request retried after a hung or dropped connection is
+    appended once, in order. A batch waits for an app **only while it makes progress**: `PARK_S` (2 s) without an ack from it parks what's left, so a
     stuck destination adds at most 2 s to anyone's batch; `PARK_MAX_S` (10 s) is the most a busy one can hold it. Parked
     rows are drained in order, under an advisory lock per app, once the destination answers; a late ack removes the
     parked copy, and one that lands while the batch is still parking is delivered, not parked. Late acks and the
@@ -409,7 +414,10 @@ docs/                 integration.md + api/openapi.json (the contract), examples
   the e2e table in the Python example's README by hand. Checks take their fixtures from the app's settings (`e2e.forbidden_credential`,
   `e2e.taken_topic`, `e2e.forbidden_table`, `e2e.own_topic`); an absent setting prints SKIP, never silence. Plans beyond
   one SP: the scalability notes (local). The isolation harness (`examples/benchmarks/isolation.py`) is the scale version: 40 apps
-  × 40 rules over a table with a failure injected while the healthy apps are measured.
+  × 40 rules over a table with a failure injected while the healthy apps are measured. **The harness deletes only the
+  Event Hubs it created** (`perf-*`, `own_hubs`): an earlier teardown deleted every topic in its provision record,
+  which then included the dev demo's two subscriber hubs (dev, 2026-11-29; Terraform recreated them). Anything that
+  deletes must check it created the thing first.
 - **Serverless JAR tasks need environment_version 4+** (`java_dependencies`). Binding a job's `run_as` to an SP needs
   the deployer to have **Service Principal: User** on it, so the app's job is its own bundle (`examples/subscribers/java`):
   in the platform bundle it made every `make demo` fail for deployers without that role.

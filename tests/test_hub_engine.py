@@ -55,6 +55,10 @@ class FakeProducer:
     def list_topics(self, topic=None, timeout=None):
         self.warmed.append(topic)
 
+    def flush(self, timeout=None):
+        self.flushed = True
+        return self.poll()
+
 
 class Hub:
     """One hub pipeline's engine on the test registry, with a fake producer per app."""
@@ -283,6 +287,38 @@ def test_each_apps_producer_is_warmed_once_it_has_a_placed_rule(pg, batch):
         e.close()
 
 
+def test_an_apps_producer_follows_its_destination_and_its_last_rule(pg, hubs, batch):
+    """A producer that outlived its topic churned its connection for hours (dev, 2026-11-29: forty producers that had
+    written to two since-deleted topics stalled and duplicated every batch). An app's producer is dropped and flushed
+    when its destination changes or its last placed rule goes; the next delivery builds a fresh one."""
+    subscribe(pg, "app_a", "eng-low", "value_num < 8", ("patient_id", "value_num"))
+    hub = hubs(pg)
+    produced, _ = hub.process(batch, 1)
+    first = hub.producers["app_a"]
+    topics = lambda produced: {t for t, _, _ in produced if "app-a" in t}  # noqa: E731 - other apps have rules too
+    assert topics(produced) == {"cat.subscribers.app-a"}
+    # the platform moves the app; its next revision carries the new topic
+    owner_query(pg, "UPDATE subscription_registry.apps SET destination_topic = 'cat.subscribers.app-a-v2' "
+                    "WHERE app_role = 'app_a'")  # fmt: skip
+    subscribe(pg, "app_a", "eng-low", "value_num < 9", ("patient_id", "value_num"))
+    produced, _ = hub.process(batch, 2)
+    second = hub.producers["app_a"]
+    assert second is not first and topics(produced) == {"cat.subscribers.app-a-v2"}
+    deadline = time.monotonic() + 3
+    while not getattr(first, "flushed", False):
+        assert time.monotonic() < deadline, "the retired producer is flushed off the batch thread"
+        time.sleep(0.02)
+    mine = "SELECT name FROM subscription_registry.subscriptions WHERE owner = 'app_a' AND enabled"
+    for (name,) in owner_query(pg, mine):  # every rule app_a has (other tests left some)
+        unsubscribe(pg, "app_a", name)
+    hub.process(batch, 3)
+    assert "app_a" not in hub.engine._producers and "app_a" not in hub.engine._topics
+    deadline = time.monotonic() + 3
+    while not getattr(second, "flushed", False):
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
 def test_the_hub_reads_and_writes_with_the_hung_request_guard():
     """A hung Event Hubs connection held a read or a write until the 60 s request timeout (benchmarks: batches spent
     10-70 s reading silver; a hung write failed the flow). Reads and the per-app producers give up after 5 s."""
@@ -292,6 +328,8 @@ def test_the_hub_reads_and_writes_with_the_hung_request_guard():
         "cat.hl7.silver_observations", "latest", "20000")  # fmt: skip
     cfg = delivery.producer_config("ehns", None)
     assert cfg["request.timeout.ms"] == 5000
+    # a request retried after a hung or dropped connection is appended once, in order (12% duplicates without it)
+    assert cfg["enable.idempotence"] is True and cfg["acks"] == "all"
 
 
 def test_the_hubs_notifications_follow_the_published_contract(batch):

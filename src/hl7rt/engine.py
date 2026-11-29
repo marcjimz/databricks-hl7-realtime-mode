@@ -41,6 +41,7 @@ REFRESH_S = 0.05  # the flows share one registry check per 50 ms
 KEEP_LOCK_S = 30.0  # how often the session lock's connection is checked
 PRUNE_REVISIONS_S = 600.0
 WARM_TIMEOUT_S = 20
+RETIRE_FLUSH_S = 15.0  # a retired producer's in-flight messages report within message.timeout.ms (10 s)
 
 
 def digest(ids: list[str]) -> str:
@@ -135,6 +136,7 @@ class Engine:
         self._topics: dict[str, str] = {}  # app -> its topic (apps with a placed rule)
         self._warmed: set[str] = set()
         self._where: dict[str, str] = {}  # subscription id -> the source it's placed in
+        self._owners: dict[str, str] = {}  # subscription id -> its app (placed rules only)
         self._failed: dict[str, int] = {}  # subscription id -> its revision that failed on data (until a new one)
         self._fresh: dict[str, set[str]] = {}  # source -> rules placed since its last good read: the first suspects
         self._last_refresh = self._last_lock = self._last_prune = 0.0
@@ -209,12 +211,14 @@ class Engine:
     def _apply(self, changed, removed) -> list[str]:
         for sid in removed:  # its app moved to another hub: that hub reports it
             source = self._where.pop(sid, None)
+            self._owners.pop(sid, None)
             if source is not None:
                 self.sets[source].remove(sid)
         placed, cancelled, failed, errors = [], [], [], {}
         for row in changed:
             rule, sid = row.rule, row.rule.subscription_id
             source = self._where.pop(sid, None)
+            self._owners.pop(sid, None)
             if source is not None:
                 self.sets[source].remove(sid)
             if not row.enabled:
@@ -228,7 +232,7 @@ class Engine:
                 errors |= refused
                 continue
             self.sets[rule.source].place(good[0], row.owner)
-            self._where[sid] = rule.source
+            self._where[sid], self._owners[sid] = rule.source, row.owner
             self._fresh.setdefault(rule.source, set()).add(sid)
             placed.append((good[0], row.owner))
         self.registry.capture(placed)
@@ -239,8 +243,32 @@ class Engine:
         for rule, owner in placed:
             if owner not in self._topics:
                 new.append(owner)
+            elif self._topics[owner] != rule.topic:  # a new destination: a fresh producer, nothing stale in its cache
+                self._retire(owner)
+                new.append(owner)
             self._topics[owner] = rule.topic
+        live = set(self._owners.values())
+        for owner in [o for o in self._topics if o not in live]:  # no placed rule left: no producer either
+            del self._topics[owner]
+            self._retire(owner)
         return new
+
+    def _retire(self, app: str):
+        """Drop the app's producer; the next delivery to the app (a new rule, a drainer) builds a fresh one. A producer
+        outlives nothing: one that kept a deleted topic in its cache churned its connection for hours (dev,
+        2026-11-29: 40 producers that had written to two since-deleted shared topics stalled and duplicated every
+        batch), and one that is never polled again can't refresh its token. Flushed off the batch thread."""
+        with self._init:
+            p = self._producers.pop(app, None)
+            self._warmed.discard(app)
+        if p is None:
+            return
+
+        def flush(p=p):
+            with contextlib.suppress(Exception):
+                p.flush(RETIRE_FLUSH_S)
+
+        threading.Thread(target=flush, daemon=True, name=f"retire-{app}").start()
 
     def _fail(self, source: str, errors: dict[str, str], revisions: dict[str, int]):
         """Rules found failing on a batch's data leave the set (FAILED until a new revision); the others go on."""

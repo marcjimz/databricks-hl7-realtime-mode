@@ -68,6 +68,7 @@ POPULATION = 500  # the Epic generator's patients: MRN00001 ... MRN00500 (hl7rt.
 MESSAGE_TYPES = ["ADT^A04", "ORU^R01", "ORM^O01", "MDM^T02"]
 HEALTHY = "iso-h{:02d}"
 BAD, BROKEN, SLOW, CHURN = "iso-bad", "iso-broken", "iso-slow", "iso-churn"
+HUB_PREFIX = "perf-"  # every Event Hub the harness creates (and the only ones it may delete)
 BROKEN_HUB, SLOW_HUB = "perf-iso-broken", "perf-iso-slow"  # the throwaway Event Hubs (hubs create|delete)
 INJECTIONS = {
     "baseline": set(),
@@ -644,7 +645,7 @@ def app_list(n_apps: int, env: dict | None = None) -> list[dict]:
     apps += [{"name": BAD, "index": n_apps}, {"name": BROKEN, "index": n_apps + 1}, {"name": SLOW, "index": n_apps + 2},
              {"name": CHURN, "index": n_apps + 3}]  # fmt: skip
     for x in apps:
-        x["topic"], x["shared"] = f"perf-{x['name']}", False
+        x["topic"], x["shared"] = f"{HUB_PREFIX}{x['name']}", False
     for x in apps:
         x["principal"] = f"perf-{x['name']}"  # a virtual principal: no service principal exists for it
         x["role"] = app_role(x["principal"])
@@ -806,10 +807,21 @@ def verdict_cmd(a):
     sys.exit(0 if passed(rows) else 1)
 
 
+def own_hubs(apps: list[dict]) -> list[str]:
+    """The Event Hubs the harness itself created: `perf-*`, not shared. Only those may be deleted. An earlier teardown
+    deleted every topic in its provision record, and the record's healthy apps then pointed at the dev demo's two
+    subscriber hubs (shared), which it dropped (dev, 2026-11-29): the hub's producers kept the deleted topics in their
+    caches and every connection churned for hours."""
+    return sorted({x["topic"] for x in apps if x["topic"].startswith(HUB_PREFIX) and not x.get("shared")})
+
+
 def teardown(a):
     env, prov = load_env(a), provisioned()
-    confirm(f"cancel every rule of {len(prov['apps'])} virtual apps, drop their rows and roles, and delete "
-            f"{BROKEN_HUB} and {SLOW_HUB}", a.yes)  # fmt: skip
+    hubs_to_delete = own_hubs(prov["apps"])
+    kept = sorted({x["topic"] for x in prov["apps"]} - set(hubs_to_delete))
+    confirm(f"cancel every rule of {len(prov['apps'])} virtual apps, drop their rows and roles, and delete the "
+            f"{len(hubs_to_delete)} Event Hubs the harness created" + (f" (kept, not ours: {kept})" if kept else ""),
+            a.yes)  # fmt: skip
     reg = Registry(env)
     try:
         n = sum(reg.cancel(x["role"]) for x in prov["apps"])
@@ -820,8 +832,10 @@ def teardown(a):
     finally:
         reg.close()
     az = Az(env, True)
-    for x in prov["apps"]:
-        az.delete(x["topic"])
+    for hub in hubs_to_delete:
+        az.delete(hub)
+    for hub in kept:
+        print(f"kept        hub {hub} (not created by the harness)")
     (RESULTS / "provision.json").unlink()
 
 

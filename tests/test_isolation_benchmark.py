@@ -105,6 +105,19 @@ def test_every_virtual_app_has_its_own_topic_as_a_real_app_does():
     assert len({a["index"] for a in apps}) == len(apps)  # distinct censuses per app
 
 
+def test_teardown_deletes_only_the_hubs_the_harness_created():
+    """An earlier provision record pointed the healthy apps at two shared, platform-owned topics, and teardown deleted
+    every topic in the record (dev, 2026-11-29). Only `perf-*` topics that aren't shared are the harness's to delete."""
+    old = [{"name": "iso-h00", "topic": "cat.subscribers.sp-demo", "shared": True},
+           {"name": "iso-h01", "topic": "cat.subscribers.sp-demo", "shared": True},
+           {"name": iso.BROKEN, "topic": iso.BROKEN_HUB, "shared": False}]  # fmt: skip
+    assert iso.own_hubs(old) == [iso.BROKEN_HUB]
+    apps = iso.app_list(3)
+    assert iso.own_hubs(apps) == sorted(a["topic"] for a in apps)
+    assert iso.own_hubs([{"topic": "perf-x", "shared": True}, {"topic": "cat.hl7.silver_messages"}]) == []
+    assert iso.HUB_PREFIX == "perf-" and iso.BROKEN_HUB.startswith(iso.HUB_PREFIX)
+
+
 # -- the scenario clock -----------------------------------------------------------------------------------------------
 def test_windows_are_back_to_back_pre_injection_recovery():
     w = iso.windows(T0, 10, 5, 7)

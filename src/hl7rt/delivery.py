@@ -45,12 +45,15 @@ SETTLE_S = 15.0  # before a replay: let the app's in-flight messages report (the
 def producer_config(namespace: str, credential) -> dict:
     """confluent-kafka settings for the hub's writes: Event Hubs' (eventhubs.producer_config, Microsoft's client
     guidance), plus acks from every replica, the Spark Kafka sink's partitioning (Java's murmur2: a patient's
-    notifications land on the same partition as before), and the 5 s hung-request guard (eventhubs.HUNG_REQUEST_GUARD)
-    with a 10 s cap on a message's whole delivery. `credential`: an azure-identity TokenCredential, e.g.
-    dbutils.credentials.getServiceCredentialsProvider(<the hub's service credential>)."""
+    notifications land on the same partition as before), the 5 s hung-request guard (eventhubs.HUNG_REQUEST_GUARD)
+    with a 10 s cap on a message's whole delivery, and the idempotent producer: a request retried after a hung or
+    dropped connection is appended once, in order (Event Hubs supports it; without it, retries after connection churn
+    put 12% of a run's notifications on the topics twice, dev 2026-11-29). `credential`: an azure-identity
+    TokenCredential, e.g. dbutils.credentials.getServiceCredentialsProvider(<the hub's service credential>)."""
     return {
         **eventhubs.producer_config(namespace, credential),
         "acks": "all",
+        "enable.idempotence": True,
         "partitioner": "murmur2_random",
         "request.timeout.ms": int(eventhubs.HUNG_REQUEST_GUARD["kafka.request.timeout.ms"]),
         "message.timeout.ms": 10000,

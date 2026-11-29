@@ -86,6 +86,10 @@ Notes:
 - **The batch that opens a circuit waits `PARK_S` (2 s)** for the stuck app; the next batch's records are that much
   older. The `steady` figures leave out the 3 s after each opening, and the verdict judges those; every notification is
   reported too.
-- **Destructive steps prompt** (creating or deleting a hub, teardown) unless `--yes`.
+- **Destructive steps prompt** (creating or deleting a hub, teardown) unless `--yes`. **Teardown deletes only the hubs
+  the harness created** (`perf-*`, never a shared one): an earlier version deleted every topic in its provision record,
+  which then included two platform-owned subscriber hubs (dev, 2026-11-29).
 - **Every virtual app has its own Event Hub**, as a real app does: two shared topics made a 2 s Event Hubs stall on one
-  topic look like the scenario's doing (every app on it parked, dev 2026-11-29).
+  topic look like the scenario's doing (every app on it parked, dev 2026-11-29). Deleting those shared topics under
+  the hub's producers is also what made every producer churn its connection for hours (the engine now drops a producer
+  whose topic changed or whose app has no rule left).
