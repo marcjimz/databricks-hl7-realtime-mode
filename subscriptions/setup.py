@@ -52,6 +52,7 @@ dbutils.widgets.text("target", "", "Target (subscriptions/targets/<target>.yml)"
 
 import json
 import os
+import sys
 from dataclasses import asdict
 from pathlib import Path
 
