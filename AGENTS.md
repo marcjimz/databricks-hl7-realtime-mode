@@ -503,7 +503,12 @@ docs/                 integration.md + api/openapi.json (the contract), isolatio
   database). `registry_owner_role` is the deployer's Lakebase role ID (`databricks postgres list-roles ...`; a user's is
   `firstname-lastname`). The schema, roles, and grants come from the `registry_init` job (`infra/registry.py`, every
   value on argv; `--target <t>` locally reads them via `databricks bundle validate -o json`). `make setup` deploys
-  twice on a fresh workspace (bluebird's pattern: the second pass settles what the first created).
+  twice on a fresh workspace (bluebird's pattern: the second pass settles what the first created). Lessons from the
+  first fresh deploy (dev, 2026-11-29): the database's `parent`/`role` reference the project **resource**
+  (`${resources.postgres_projects.registry_project.project_id}`), or it is created before the project exists; two
+  targets in one catalog need distinct `hub_schema` values (`SCHEMA_ALREADY_EXISTS`); a serverless python task
+  `exec()`s its script without `__file__`, so the job passes `--root=${workspace.file_path}`; a plain CLI command in
+  the Makefile needs `-t $(TARGET)` (`DBXT`) to address the target's workspace, or it hits the default profile's.
 - **`make up`** builds or rebuilds Azure (Terraform plan → you confirm → apply) and then runs `make uc`. After a sandbox
   wipe, rerun `make up`, then `make demo`. The Makefile reads the workspace URL, `catalog`, and `eh_namespace` from
   Terraform outputs (`DATABRICKS_HOST`, `BUNDLE_VAR_*`) for the dev target only and authenticates with the Azure CLI, so
