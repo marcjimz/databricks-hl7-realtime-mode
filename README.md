@@ -47,6 +47,11 @@ Open the Subscription API's URL: its Swagger page is the guide. Four calls, any 
 
 ## Deploy it over your own table
 
+Two deployment patterns, same rules, API, and app code either way:
+- **Shared hub** (the default): the platform runs one hub, `edp_shared`, for every app.
+- **An app's own hub:** a team deploys the same hub from the [`hub/`](hub/README.md) bundle, as its own service
+  principal, serving only its apps. Pick it when a team wants its own compute, cost line, and blast radius.
+
 [subscriptions/README.md](subscriptions/README.md): one page. Prerequisites (a group, per app, the platform once), three
 deploy steps from a Git folder of this repo (configure, deploy the bundle, run the setup notebook), subscribe from a
 notebook, verify, operate. Nothing is created in Azure: your Event Hubs namespace, topics, and credentials already
@@ -67,8 +72,7 @@ LAKEHOUSE (micro-batch, off the hot path)
   100 ms. Subscriptions from the silver topics: p99 2.5 s (2.9 s at 50 apps and 2,000 rules); over a Delta table,
   the table's commit cadence adds to that (p99 7.9 s on a table that commits every 4 s). Rule edit → live: p99 ~4 s.
 - **Everything is Entra ID through Unity Catalog service credentials:** no keys or connection strings anywhere.
-- An **Epic JSON** pipeline (`src/pipelines/epic_json`) is a drop-in for a pre-parsed Epic feed, and an optional
-  **Power BI** live dashboard (`infra/fabric`, `make powerbi`) reads the lakehouse tables.
+- An **Epic JSON** pipeline (`src/pipelines/epic_json`) is a drop-in for a pre-parsed Epic feed.
 
 ### Run it
 

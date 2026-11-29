@@ -679,7 +679,7 @@ $$;
 -- Every app's rules in one place, so it's for the platform team only: nothing here is granted to `subscriber`.
 CREATE SCHEMA IF NOT EXISTS subscription_monitor;
 
--- (Columns are only appended: the dashboards and the Power BI views read these by name. `template` stays, always NULL,
+-- (Columns are only appended: the dashboards read these by name. `template` stays, always NULL,
 -- from the data templates that went with platform onboarding.)
 DROP VIEW IF EXISTS subscription_monitor.subscriptions;  -- views only: dropped and recreated, so columns can change
 CREATE VIEW subscription_monitor.subscriptions AS

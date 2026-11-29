@@ -137,23 +137,3 @@ def test_registry_help_matches_what_make_registry_does():
     make = (ROOT / "Makefile").read_text()
     assert "make registry" in make and "onboard" not in make, "apps register themselves"
     assert "admin GRANTs" in make
-
-
-# The live Power BI dashboard's Fabric capacity (infra/fabric): its own tenant and subscription, so nothing is fixed.
-FABRIC = ROOT / "infra/fabric"
-
-
-def test_fabric_stack_is_tagged_and_hardcodes_no_tenant_or_subscription():
-    tf = "".join(p.read_text() for p in FABRIC.glob("*.tf"))
-    assert "owner = var.owner" in tf, "sandbox policy requires an owner tag"
-    assert "RemoveAfter = var.remove_after" in tf and "YYYY-MM-DD" in tf, "the subscription deletes untagged resources"
-    assert "var.subscription_id" in tf and "var.tenant_id" in tf
-    assert not re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", tf), "no hardcoded IDs"
-    assert "role_assignment" not in tf, "a capacity names its admins; no role assignments needed"
-
-
-def test_makefile_and_powerbi_script_read_existing_fabric_outputs():
-    outputs = set(re.findall(r'^output "(\w+)"', (FABRIC / "outputs.tf").read_text(), re.M))
-    used = set(re.findall(r"\$\(FAB\) output -raw (\w+)", (ROOT / "Makefile").read_text()))
-    used |= set(re.findall(r'tf_output\("fabric", "(\w+)"\)', (ROOT / "infra/powerbi.py").read_text()))
-    assert used and used <= outputs, f"reads missing outputs: {used - outputs}"
