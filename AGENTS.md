@@ -497,14 +497,13 @@ docs/                 integration.md + api/openapi.json (the contract), isolatio
   pipeline and both feeds), `make clear-data`, `make stop` (stops compute billing). Elsewhere: `make preflight`,
   `make setup` (first time), `make deploy`, `make stop` with `TARGET=<name>` (README.md). Deploy starts new or changed
   continuous pipelines; `run` starts the rest.
-- **The registry is a bundle resource** (`resources/registry/lakebase.yml`: `postgres_projects` + `postgres_databases`,
-  `prevent_destroy`, `replace_existing` to adopt the project's default `databricks_postgres`; the App's postgres
-  resource references `${resources.postgres_databases.registry_database.database_id}`, so the App is created after the
-  database). `registry_owner_role` is the deployer's Lakebase role ID (`databricks postgres list-roles ...`; a user's is
-  `firstname-lastname`). The schema, roles, and grants come from the `registry_init` job (`infra/registry.py`, every
+- **The registry is a bundle resource** (`resources/registry/lakebase.yml`: a `postgres_projects` project with
+  `prevent_destroy`; its default database `databricks_postgres` is the registry, so no `postgres_databases` resource and
+  no owner role to look up; the App's postgres resource references `${resources.postgres_projects.registry_project.project_id}`,
+  so the App is created after the project). The schema, roles, and grants come from the `registry_init` job (`infra/registry.py`, every
   value on argv; `--target <t>` locally reads them via `databricks bundle validate -o json`). `make setup` deploys
   twice on a fresh workspace (bluebird's pattern: the second pass settles what the first created). Lessons from the
-  first fresh deploy (dev, 2026-11-29): the database's `parent`/`role` reference the project **resource**
+  first fresh deploy (dev, 2026-11-29): anything that names the project references the project **resource**
   (`${resources.postgres_projects.registry_project.project_id}`), or it is created before the project exists; two
   targets in one catalog need distinct `hub_schema` values (`SCHEMA_ALREADY_EXISTS`); a serverless python task
   `exec()`s its script without `__file__`, so the job passes `--root=${workspace.file_path}`; a plain CLI command in

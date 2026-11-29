@@ -1,6 +1,6 @@
 ![Databricks](docs/images/dbx-banner.jpeg)
 
-# The subscription hub
+# Subscription hub for dynamic application runtimes
 
 Apps subscribe to a streaming table (or Kafka topics) with Databricks SQL and receive every matching record on their
 own Event Hubs topic within seconds. Unity Catalog decides who may subscribe: the API compiles each rule as the caller.
@@ -37,9 +37,10 @@ Databricks (serverless compute, Lakebase, and Databricks Apps enabled)
   - `CAN MANAGE` on the warehouse
   - may create a Lakebase project and a Databricks App
 
-Every name above is a bundle variable (in parentheses), set per target in `databricks.yml`, never in the code; the
-bundle grants the group `CAN USE` on the App and lets every workspace user open it (`app_viewers`).
-`make preflight` checks these, read-only; `make deploy` prints the `GRANT`s for the group as copy-paste SQL.
+Every name in parentheses is a bundle variable: set it per target in `databricks.yml`, never in the code.
+- `make preflight` checks all of the above, read-only
+- `make deploy` prints the `GRANT` statements for the group, ready to paste into a SQL editor
+- The bundle grants the group `CAN USE` on the App, and lets every workspace user open the App's guide (`app_viewers`)
 
 ## Configure
 
@@ -55,7 +56,6 @@ Copy the `example` target in [`databricks.yml`](databricks.yml), name it, fill i
 | `eh_namespace` | the subscribers' namespace |
 | `eh_service_credential` | the hub's UC service credential |
 | `warehouse` | serverless SQL warehouse, by name |
-| `registry_owner_role` | your Lakebase role ID (`databricks postgres list-roles projects/<project>/branches/production`) |
 | `registry_project`, `subscription_api_app`, `hub_schema` | names; unique per target |
 | `subscriber_group` | `hl7-subscribers`, or yours |
 
@@ -69,21 +69,88 @@ make stop      TARGET=<name>   # stop the hubs and the App
 ```
 
 - Identity: the CLI's default profile, or `PROFILE=<name>`
-- A team's own hub: the same bundle, its own target
-  - to run as a service principal: deploy as it (`PROFILE=`) and pin `run_as`
+  - as a service principal: its profile, and `run_as` in the target
 
-## Run the example
+## Examples
 
-- Python: `uv run python examples/subscribers/python/subscriber.py --e2e`
-  - 26 live checks; without `--e2e` it prints matches
-- Java: `mvn -q -f examples/subscribers/java/pom.xml package && java -jar examples/subscribers/java/target/hl7-subscriber.jar --e2e`
-- Settings for both ([python](examples/subscribers/python), [java](examples/subscribers/java))
-  - the service principal's profile
-  - `api.app`, `destination.topic`, `destination.credential`
-- Notebook, as yourself: `examples/subscribers/python/notebook` on serverless
-  - widgets `api_app`, `destination_topic`, `destination_credential`, `source`
-  - edit `RULES`, Run all
-- Any language: the App's `/docs` page, or [docs/integration.md](docs/integration.md)
+The same app twice, [Python](examples/subscribers/python) and [Java](examples/subscribers/java): each declares the rules
+in its `my_subscriptions` file as the app's service principal, then listens on the app's topic. Settings for both: the
+service principal's profile, `api.app`, `destination.topic`, `destination.credential`.
+
+### Python
+
+```
+uv run python examples/subscribers/python/subscriber.py
+```
+```
+signed in   as sp-my-app (<application id>)
+subscribed  critical-potassium     revision 3 ACCEPTED
+hub         critical-potassium     revision 3 ACTIVE
+listening   on my-catalog.subscribers.sp-my-app as consumer group sp-my-app-python (Ctrl-C to stop)
+2026-11-29T22:41:07.512Z  critical-potassium     rev 3  {"patient_id": "MRN0042817", "value_num": 6.8, "units": "mmol/L"}
+2026-11-29T22:41:12.104Z  critical-potassium     rev 3  {"patient_id": "MRN0013350", "value_num": 7.1, "units": "mmol/L"}
+```
+
+Edit `my_subscriptions.py` and run again: an unchanged rule keeps its revision (`ACCEPTED (unchanged)`), a deleted one is
+cancelled, and a refused one exits non-zero with Databricks' own error.
+
+### The 26 end-to-end checks
+
+```
+uv run python examples/subscribers/python/subscriber.py --e2e
+```
+```
+signed in   as sp-my-app (<application id>)
+PASS  Sign in
+PASS  Connection from the API
+PASS  This app's hub
+PASS  Own Event Hubs credential
+PASS  Another credential
+PASS  Read a hub that isn't this app's
+PASS  Write to its own hub (forge a notification)
+...
+PASS  Cancel
+PASS  Hub heartbeat
+
+| # | Check | Input | Expected | Actual | Result |
+|---|---|---|---|---|---|
+| 1 | Sign in | profile sp-my-app | a service principal | <application id> | PASS |
+...
+
+26 checks, 0 failed
+```
+
+The checks use `e2e-*` names and their own consumer group, so they run beside the app itself. The list is in the
+[Python example's README](examples/subscribers/python/README.md).
+
+### Java
+
+```
+mvn -q -f examples/subscribers/java/pom.xml package
+java -jar examples/subscribers/java/target/hl7-subscriber.jar
+java -jar examples/subscribers/java/target/hl7-subscriber.jar --e2e
+```
+
+Same settings, same output, same exit codes as the Python example.
+
+### Notebook, as yourself
+
+`examples/subscribers/python/notebook` on serverless compute (environment version 4): set the widgets `api_app`,
+`destination_topic`, `destination_credential`, and `source`, edit `RULES`, Run all.
+
+```
+signed in   as <your name> (<you@example.com>) as a user
+subscribed  ed-arrivals            revision 1 ACCEPTED
+hub         ed-arrivals            revision 1 ACTIVE
+listening   on my-catalog.subscribers.my-team as consumer group <you>-notebook (Ctrl-C to stop)
+2026-11-29T22:52:30.088Z  ed-arrivals            rev 1  {"msg_type": "ADT^A04", "patient_id": "MRN0007714", "point_of_care": "ED"}
+done        ran for 300 s
+```
+
+### Any language
+
+The App's `/docs` page is the guide; [docs/integration.md](docs/integration.md) has the handshake, the Event Hubs token,
+and the notification envelope.
 
 ## Operate
 

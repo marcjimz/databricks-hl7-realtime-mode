@@ -59,24 +59,25 @@ def test_the_platform_deploys_on_every_target():
         "schemas": {"hub"},
         "apps": {"subscription_api"},
         "postgres_projects": {"registry_project"},
-        "postgres_databases": {"registry_database"},
         "jobs": {"registry_init", "preflight"},
     }
 
 
 def test_the_registry_is_never_destroyed_by_a_deploy():
     doc = _yml(RESOURCES / "registry/lakebase.yml")["resources"]
+    assert set(doc) == {"postgres_projects"}, (
+        "the project only: its default database is the registry (no owner role to set)"
+    )
     (project,) = doc["postgres_projects"].values()
-    (database,) = doc["postgres_databases"].values()
-    assert project["lifecycle"] == {"prevent_destroy": True} and database["lifecycle"] == {"prevent_destroy": True}
+    assert project["lifecycle"] == {"prevent_destroy": True}
     assert project["enable_pg_native_login"] is False, "identities only: no Postgres passwords"
-    assert database["replace_existing"] is True, "a new project already has databricks_postgres: adopt it"
-    assert database["role"].endswith("/roles/${var.registry_owner_role}"), "the deployer owns the registry"
     (api,) = _yml(RESOURCES / "apps/subscription_api.yml")["resources"]["apps"].values()
     registry = next(r for r in api["resources"] if r["name"] == "registry")
-    assert "${resources.postgres_databases.registry_database.database_id}" in registry["postgres"]["database"], (
-        "the App binds to the bundle's database, so it is created after it"
+    ref = "${resources.postgres_projects.registry_project.project_id}"
+    assert ref in registry["postgres"]["branch"] and ref in registry["postgres"]["database"], (
+        "the App binds to the project's default database through the project resource, so it is created after it"
     )
+    assert registry["postgres"]["database"].endswith("/databases/${var.registry_database_id}")
 
 
 def test_every_variable_a_resource_uses_is_declared():
@@ -99,14 +100,13 @@ def test_a_target_block_is_the_whole_environment():
     """Variables without a default (or a lookup) are the environment: the example target sets them, and the Makefile
     supplies dev's from Terraform."""
     required = {n for n, spec in BUNDLE["variables"].items() if "default" not in spec and "lookup" not in spec}
-    assert required == {"catalog", "eh_namespace", "registry_owner_role"}, sorted(required)
+    assert required == {"catalog", "eh_namespace"}, sorted(required)
     example = BUNDLE["targets"]["example"]
     assert required <= set(example["variables"]), "the example sets every value a deployment needs"
     assert example["workspace"]["host"].startswith("https://adb-"), "a target pins its workspace"
     assert "default" not in example, "dev is the default target"
     dev_block = re.search(r"ifeq \(\$\(TARGET\),dev\)(.*?)endif", MAKEFILE, re.S).group(1)
     assert "BUNDLE_VAR_catalog" in dev_block and "BUNDLE_VAR_eh_namespace" in dev_block, "dev's values: Terraform's"
-    assert BUNDLE["targets"]["dev"]["variables"]["registry_owner_role"], "the owner's Lakebase role"
     for name, target in BUNDLE["targets"].items():
         assert target.get("mode") != "development", f"{name}: development mode turns continuous off"
 

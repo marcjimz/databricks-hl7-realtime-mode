@@ -1,7 +1,7 @@
-# The subscription registry: a Lakebase (Postgres) project and its default database, owned by the bundle. The registry
-# holds every app's rules and status, so neither is ever destroyed or recreated by a deploy (prevent_destroy). The init
-# job (init_job.yml) applies the schema; the API and the hubs connect with credentials Unity Catalog mints for their
-# own identities (no native Postgres passwords).
+# The subscription registry: a Lakebase (Postgres) project owned by the bundle; its default database (databricks_postgres)
+# is the registry. It holds every app's rules and status, so a deploy never destroys or recreates it (prevent_destroy).
+# The init job (init_job.yml) applies the schema as the deployer; the API and the hubs connect with credentials Unity
+# Catalog mints for their own identities (no native Postgres passwords).
 resources:
   postgres_projects:
     registry_project:
@@ -20,13 +20,3 @@ resources:
         - key: managed-by
           value: databricks-asset-bundle
 
-  postgres_databases:
-    registry_database:
-      lifecycle:
-        prevent_destroy: true
-      # the project resource's id, not the variable: the database is created after the project exists
-      parent: projects/${resources.postgres_projects.registry_project.project_id}/branches/production
-      database_id: ${var.registry_database_id}
-      postgres_database: ${var.registry_database}
-      replace_existing: true  # a new project already has this database: adopt it (and an existing registry's)
-      role: projects/${resources.postgres_projects.registry_project.project_id}/branches/production/roles/${var.registry_owner_role}

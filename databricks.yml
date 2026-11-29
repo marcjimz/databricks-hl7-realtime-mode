@@ -125,8 +125,6 @@ variables:
   registry_database_id:
     description: The database's control-plane ID (the default database's).
     default: databricks-postgres
-  registry_owner_role:
-    description: The deployer's Lakebase role ID, owner of the registry database (`databricks postgres list-roles projects/<project>/branches/production` lists them; a user's is firstname-lastname).
   registry_min_cu:
     description: The registry's compute, minimum CU (it scales to zero after registry_suspend_timeout).
     default: "0.5"
@@ -203,13 +201,11 @@ targets:
   # outputs for this target only, so a weekly rebuild needs no edits here. The demo (resources/demo) deploys here only.
   dev:
     default: true
-    variables:
-      registry_owner_role: marcin-jimenez
 
   # An environment of your own: copy this block, name it (`prod`, `test`...), fill in the <values>, then
   #   make preflight TARGET=<name> [PROFILE=<cli profile>]    read-only checks, suggests the table settings
   #   make setup     TARGET=<name> [PROFILE=<cli profile>]    first time; afterwards: make deploy
-  # The deployer owns the Lakebase registry: to run as a service principal, deploy AS it (PROFILE=) and pin run_as.
+  # The deployer owns the Lakebase registry project: to run as a service principal, deploy AS it (PROFILE=) and pin run_as.
   example:
     workspace:
       host: https://adb-<workspace-id>.<n>.azuredatabricks.net
@@ -217,7 +213,6 @@ targets:
     #   service_principal_name: ${var.deployer_service_principal}
     variables:
       # deployer_service_principal: <application id>
-      registry_owner_role: <firstname-lastname, or the service principal's Lakebase role ID>
       catalog: <catalog>
       # The source: a streaming table (comma list), or `silver` to read the silver topics named above
       subscription_tables: <catalog>.<schema>.epic_realtime
