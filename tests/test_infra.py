@@ -128,7 +128,9 @@ def test_registry_prints_the_admin_grants_and_runs_none_of_them():
     body = REGISTRY.split("def admin_grants(")[1].split("\ndef ")[0]
     assert "sql(w," not in body and "statement_execution" not in body, "printed, never run"
     assert "GRANT SELECT ON TABLE" not in REGISTRY.replace(body, ""), "SELECT is only ever printed"
-    assert "apps.update_permissions" not in REGISTRY and "AppPermissionLevel" not in REGISTRY, "the bundle grants the App"
+    assert "apps.update_permissions" not in REGISTRY and "AppPermissionLevel" not in REGISTRY, (
+        "the bundle grants the App"
+    )
 
 
 def test_registry_help_matches_what_make_registry_does():

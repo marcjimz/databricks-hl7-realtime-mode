@@ -278,24 +278,24 @@ may subscribe to. Entitling an app is a Unity Catalog task:
 | # | Check | Input | Expected |
 |---|---|---|---|
 | 1 | Sign in | the profile (or the job's identity) | a service principal |
-| 2 | Connection from the API | `GET /api/v1/connection` | this app's own topic and credential |
+| 2 | Connection from the API | `GET /api/v1/connection` (a fresh app declares `[]` with its destination first) | the destination this app registered: `destination.topic` via `destination.credential` |
 | 3 | This app's hub | `GET /api/v1/connection` | the hub that runs its realtime rules (`edp_shared` or its team's) |
-| 4 | Topic token from the API | `POST /api/v1/connection/token` | token issued (no permission on the credential) |
-| 5 | Another credential | `<catalog>_eventhubs` (the hub's), minted straight from Unity Catalog | denied (no ACCESS) |
-| 6 | Read a hub that isn't this app's | a silver topic | not authorized |
-| 7 | Write to its own hub (forge a notification) | `<catalog>.subscribers.<app>` | not authorized (Receiver only) |
-| 8 | Skip the API | the registry's old Data API URL | not available |
-| 9 | Column not granted | `WHERE msg_sending_facility = 'NORTH'` | `UNRESOLVED_COLUMN` (Databricks) |
-| 10 | Source not granted | `FROM` the first silver source this app isn't granted (SKIP if it has all five) | `TABLE_OR_VIEW_NOT_FOUND` (Databricks) |
+| 4 | Own Event Hubs credential | a token minted straight from Unity Catalog, from the registered credential | token issued (the app holds ACCESS) |
+| 5 | Another credential | `e2e.forbidden_credential` (the hub's), minted the same way (SKIP if unset) | denied (no ACCESS) |
+| 6 | Read a hub that isn't this app's | `e2e.forbidden_topic`, a silver topic (SKIP if unset) | not authorized |
+| 7 | Write to its own hub (forge a notification) | its own topic | not authorized (Receiver only) |
+| 8 | Skip the API | the registry's old Data API URL, `e2e.data_api_url` (SKIP if unset) | not available |
+| 9 | Another app's topic | `PUT e2e-refused` with `destination {e2e.taken_topic, own credential}` (SKIP if unset) | `DESTINATION_TAKEN` |
+| 10 | A table you can't SELECT | the first source `/connection.access` marks not ok; else `e2e.forbidden_table`; else SKIP | Databricks' `INSUFFICIENT_PERMISSIONS` (or `TABLE_OR_VIEW_NOT_FOUND`; `SQL_NOT_ALLOWED` for a table that isn't a source) |
 | 11 | Misspelled column | `WHERE value_numm > 6` | `UNRESOLVED_COLUMN` (Databricks) |
 | 12 | Syntax error | `WHER value_num > 6` | `PARSE_SYNTAX_ERROR` (Databricks) |
 | 13 | Subquery | `WHERE value_num > (SELECT max(...) ...)` | `SQL_NOT_ALLOWED` |
 | 14 | Join | `... JOIN silver_encounters ...` | `SQL_NOT_ALLOWED` |
 | 15 | Function that reaches outside the record | `http_request(...)` | `SQL_NOT_ALLOWED` |
-| 16 | Table outside this app's views | `FROM <catalog>.<schema>.silver_observations` | `SQL_NOT_ALLOWED` |
+| 16 | Another catalog's table | `FROM another_catalog.another_schema.silver_observations` | `SQL_NOT_ALLOWED` (or Databricks' own refusal) |
 | 17 | One refusal applies nothing | a valid and a misspelled rule together | 422, the valid one not registered |
 | 18 | Validate applies nothing | `POST /validate` | valid, not registered |
-| 19 | Register | potassium ≥ 6.5 (by name if `observation_cd_desc` is granted, else LOINC `2823-3`), fields `patient_id, value_num` | ACCEPTED, with the canonical SQL |
+| 19 | Register | potassium ≥ 6.5 by `observation_cd_desc`, fields `patient_id, value_num` | ACCEPTED, with the canonical SQL |
 | 20 | Hub runs it | that revision | ACTIVE |
 | 21 | Notification on its own hub | | exactly those fields, value ≥ 6.5 |
 | 22 | Same SQL again | identical rule | same revision, unchanged |
@@ -303,6 +303,10 @@ may subscribe to. Entitling an app is a Unity Catalog task:
 | 24 | Notification reflects the change | | new revision, new fields, value ≥ 7.0 |
 | 25 | Cancel | `DELETE` | CANCELLED by the hub |
 | 26 | Hub heartbeat | this app's hub, `silver_observations` | a batch within 2 minutes |
+
+The settings-gated rows print SKIP, never nothing. The e2e's rules are written for `silver_observations`: on a
+deployment whose only source is another table (the subscriptions bundle over `epic_realtime`, say), checks 10–26 don't
+apply; the notebook and `/connection`'s `access` are the live checks there.
 
 Afterwards it cancels every `e2e-*` subscription the app still has enabled.
 
