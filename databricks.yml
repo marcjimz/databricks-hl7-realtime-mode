@@ -31,10 +31,10 @@ artifacts:
 variables:
   # -- The source apps subscribe to: a streaming table, or the silver topics --------------------------------------------
   catalog:
-    description: Unity Catalog catalog of the hub's working schema (and of the silver tables, when the source is the silver topics). The deployer needs USE CATALOG and CREATE SCHEMA on it.
+    description: Unity Catalog catalog of the source (the silver tables, when the source is the silver topics). The deployer needs USE CATALOG on it, and nothing is created in it.
   hub_schema:
-    description: The hub pipelines' target schema in catalog (the bundle creates it; the hubs write no tables there). One per target in a catalog.
-    default: hl7_subscriptions
+    description: An existing schema in catalog that the hub pipelines name as their target (a pipeline must name one; the hubs create nothing in it). Default the source's schema, so reading the source is the only grant the deployer needs; for a table source, set it to the table's schema.
+    default: ${var.schema}
   subscription_tables:
     description: Streaming (Delta) tables apps subscribe to, a comma list of <catalog>.<schema>.<table>; each is a source named after its table (rules say FROM <table>). `silver` (the default) means none, so the hub reads the silver topics below.
     default: silver
@@ -216,6 +216,7 @@ targets:
       catalog: <catalog>
       # The source: a streaming table (comma list), or `silver` to read the silver topics named above
       subscription_tables: <catalog>.<schema>.epic_realtime
+      hub_schema: <schema>  # the source table's schema: the hub pipelines name it as their target and create nothing in it
       subscription_table_offset: xxhash64(msg_id)
       subscription_table_ts: _ingested_at
       eh_namespace: <the subscribers' Event Hubs namespace>

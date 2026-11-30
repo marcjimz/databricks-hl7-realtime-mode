@@ -23,7 +23,7 @@ def registry():
 
 
 VALUES = {
-    "catalog": "lab", "schema": "hl7_realtime", "hub_schema": "hl7_subscriptions",
+    "catalog": "lab", "schema": "hl7_realtime",
     "subscription_tables": "main.clinical.epic_realtime, `main`.clinical.adt_events",
     "registry_project": "hl7-subscriptions-lab", "registry_database": "databricks_postgres",
     "registry_endpoint": "projects/hl7-subscriptions-lab/branches/production/endpoints/primary", "warehouse_id": "wh1",
@@ -120,7 +120,7 @@ def test_the_arguments_match_the_bundles_variables(registry):
 
 def _config(registry, **overrides):
     values = {
-        "catalog": "lab", "schema": "hl7_realtime", "hub_schema": "hl7_subscriptions", "project": "p",
+        "catalog": "lab", "schema": "hl7_realtime", "project": "p",
         "endpoint": "projects/p/branches/production/endpoints/primary", "database": "databricks_postgres",
         "warehouse_id": "wh1", "api_app": "hl7-subscriptions-lab", "hub_credential": "lab_hub_eh",
         "tables": {"epic_realtime": "main.clinical.epic_realtime", "adt_events": "main.clinical.adt_events"},

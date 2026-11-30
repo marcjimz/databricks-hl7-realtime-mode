@@ -8,7 +8,7 @@
 # once per source with hl7.subscriptions.sources (about 3.7x the cost).
 x-hub: &hub
   catalog: ${var.catalog}
-  schema: ${resources.schemas.hub.name}
+  schema: ${var.hub_schema}  # an existing schema (the source's by default): a pipeline must name one; the hub creates nothing in it
   serverless: true
   continuous: true
   channel: PREVIEW

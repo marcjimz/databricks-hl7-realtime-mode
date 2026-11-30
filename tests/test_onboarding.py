@@ -26,7 +26,7 @@ def db(pg):
 
 def _config(registry, **overrides):
     values = {
-        "catalog": "cat", "schema": "hl7_realtime", "hub_schema": "hl7_subscriptions", "project": "p",
+        "catalog": "cat", "schema": "hl7_realtime", "project": "p",
         "endpoint": "projects/p/branches/production/endpoints/primary", "database": "databricks_postgres",
         "warehouse_id": "wh", "api_app": "hl7-subscriptions-dev", "hub_credential": "cat_eventhubs",
         "tables": {"silver_orders": "cat.hl7_realtime.silver_orders"},

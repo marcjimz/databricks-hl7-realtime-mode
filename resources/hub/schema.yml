@@ -1,7 +1,0 @@
-# The hub pipelines' target schema. A pipeline needs one; the hubs write no tables to it.
-resources:
-  schemas:
-    hub:
-      catalog_name: ${var.catalog}
-      name: ${var.hub_schema}
-      comment: The subscription hub pipelines (no tables)

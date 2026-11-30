@@ -47,7 +47,8 @@ def test_the_demo_deploys_on_dev_only():
 
 
 def test_the_platform_deploys_on_every_target():
-    """The hub, its schema, the API, the registry, and the init and preflight jobs are top-level resources."""
+    """The hub, the API, the registry, and the init and preflight jobs are top-level resources (no schema: the hub
+    names the source's)."""
     kinds = {}
     for f in _platform_files():
         doc = _yml(f)
@@ -56,7 +57,6 @@ def test_the_platform_deploys_on_every_target():
             kinds.setdefault(kind, set()).update(items)
     assert kinds == {
         "pipelines": {"subscription_hub", "subscription_hub_deferred"},
-        "schemas": {"hub"},
         "apps": {"subscription_api"},
         "postgres_projects": {"registry_project"},
         "jobs": {"registry_init", "preflight"},

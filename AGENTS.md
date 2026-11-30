@@ -24,7 +24,7 @@ LAKEHOUSE PATH (SDP micro-batch, off the hot path)
   Subscription API (a Databricks App; the rules live in a Lakebase registry), the micro-batch hub delivers matches to
   each app's own topic, and the same example client in Python and Java (`examples/subscribers/`) shows the client side.
   Its source is a streaming table a workspace already has (`subscription_tables`) or the silver topics (`silver`).
-- **One bundle.** `databricks.yml` + `resources/` deploy the hub (both tiers), its schema, the API, the Lakebase registry
+- **One bundle.** `databricks.yml` + `resources/` deploy the hub (both tiers), the API, the Lakebase registry
   (a bundle resource), the registry init job, and the preflight job on every target; the HL7 demo below is declared
   under `targets.dev` only (`resources/demo/`). An environment is a target block (copy `example`; private values go in
   the gitignored `targets/*.yml`). A team that wants its own hub deploys the bundle to its own target. The Makefile is a
@@ -65,7 +65,7 @@ LAKEHOUSE PATH (SDP micro-batch, off the hot path)
 databricks.yml        the one bundle: variables with defaults; targets dev (the owner's sandbox) and example (copy it)
 targets/              (gitignored) private target blocks with a workspace's real values; included by databricks.yml
 resources/            everything deployed, the hub first:
-  hub/                  subscription_hub.yml (both tiers, one anchor pair), schema.yml (the hubs' target schema)
+  hub/                  subscription_hub.yml (both tiers, one anchor pair; their target schema is the source's: nothing is created)
   apps/                 subscription_api.yml (the Subscription API App)
   registry/             lakebase.yml (the registry project + database), init_job.yml, preflight_job.yml
   demo/                 the HL7 demo, declared under targets.dev only: RTM pipelines, generators, lakehouse mirror,
@@ -507,10 +507,19 @@ docs/                 integration.md + api/openapi.json (the contract), isolatio
   value on argv; `--target <t>` locally reads them via `databricks bundle validate -o json`). `make setup` deploys
   twice on a fresh workspace (bluebird's pattern: the second pass settles what the first created). Lessons from the
   first fresh deploy (dev, 2026-11-29): anything that names the project references the project **resource**
-  (`${resources.postgres_projects.registry_project.project_id}`), or it is created before the project exists; two
-  targets in one catalog need distinct `hub_schema` values (`SCHEMA_ALREADY_EXISTS`); a serverless python task
+  (`${resources.postgres_projects.registry_project.project_id}`), or it is created before the project exists; a serverless python task
   `exec()`s its script without `__file__`, so the job passes `--root=${workspace.file_path}`; a plain CLI command in
   the Makefile needs `-t $(TARGET)` (`DBXT`) to address the target's workspace, or it hits the default profile's.
+- **A Unity Catalog pipeline must name a target schema, even one that creates no tables.** The Pipelines API accepts a
+  spec with a catalog and no schema (a dry run passes), but the update fails at Unity Catalog initialization: "Target
+  schema must be set when targeting catalogs using Default Storage in a pipeline or when using Direct Publishing Mode"
+  (a schema-less probe hub on dev, 2026-11-30). An existing pipeline can't unset its schema either ("Cannot unset
+  'schema' field once it's defined ... create a new pipeline"). So the hub names an **existing** schema, the source's
+  by default (`hub_schema`, default `${var.schema}`; a table source sets it to the table's schema), and creates nothing in
+  it: the deployer needs no Unity Catalog grant beyond reading the source (`USE CATALOG`, `USE SCHEMA`, `SELECT`). The
+  bundle creates no schema (the earlier `schemas.hub` was unbound from the dev and rehearsal deployments, not dropped).
+  Verified with the catalog owner's identity; a least-privilege run (an identity holding only those grants) needs
+  `run_as` a service principal, which needs the deployer to hold Service Principal: User on it.
 - **`make up`** builds or rebuilds Azure (Terraform plan → you confirm → apply) and then runs `make uc`. After a sandbox
   wipe, rerun `make up`, then `make demo`. The Makefile reads the workspace URL, `catalog`, and `eh_namespace` from
   Terraform outputs (`DATABRICKS_HOST`, `BUNDLE_VAR_*`) for the dev target only and authenticates with the Azure CLI, so

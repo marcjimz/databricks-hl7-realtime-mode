@@ -31,9 +31,8 @@ Databricks (serverless compute, Lakebase, and Databricks Apps enabled)
   - `CAN USE` on a serverless SQL warehouse (`warehouse`)
   - the `databricks-sql-access` entitlement
 - The deployer
-  - `USE CATALOG` and `CREATE SCHEMA` on the catalog
-    - the bundle creates the hub pipelines' schema, `<catalog>.<hub_schema>`: a pipeline needs one; the hub writes no tables to it
-  - `SELECT` on the source
+  - `USE CATALOG` on the catalog, `USE SCHEMA` and `SELECT` on the source: nothing is created in Unity Catalog
+    - a pipeline must name a target schema, so the hub names the source's (`hub_schema`) and creates nothing in it
   - `ACCESS` on the hub's credential
   - `CAN MANAGE` on the warehouse
   - will create a Lakebase project and a Databricks App, so it needs the right to create both
@@ -59,7 +58,8 @@ Copy the `example` target in [`databricks.yml`](databricks.yml), name it, fill i
 | `eh_namespace` | the subscribers' namespace |
 | `eh_service_credential` | the hub's UC service credential |
 | `warehouse` | serverless SQL warehouse, by name |
-| `registry_project`, `subscription_api_app`, `hub_schema` | names; unique per target |
+| `hub_schema` | the source table's schema (an existing one; the hub creates nothing in it) |
+| `registry_project`, `subscription_api_app` | names; unique per target |
 | `subscriber_group` | `hl7-subscribers`, or yours |
 
 ### Table source

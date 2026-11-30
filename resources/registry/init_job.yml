@@ -25,7 +25,6 @@ resources:
               - --root=${workspace.file_path}  # exec()'d without __file__: where src/ and registry.sql are
               - --catalog=${var.catalog}
               - --schema=${var.schema}
-              - --hub_schema=${var.hub_schema}
               - --subscription_tables=${var.subscription_tables}
               - --registry_project=${var.registry_project}
               - --registry_endpoint=${var.registry_endpoint}

@@ -99,7 +99,7 @@ def silver_tables(catalog: str, schema: str) -> dict[str, str]:
 
 # The job's arguments = the bundle's variables (resources/registry/init_job.yml); --target reads them from the bundle.
 ARGS = {
-    "catalog": "catalog", "schema": "schema", "hub_schema": "hub_schema", "subscription_tables": "subscription_tables",
+    "catalog": "catalog", "schema": "schema", "subscription_tables": "subscription_tables",
     "registry_project": "registry_project", "registry_endpoint": "registry_endpoint",
     "registry_database": "registry_database", "warehouse_id": "warehouse_id", "subscriber_group": "subscriber_group",
     "api_app": "subscription_api_app", "hub_credential": "hub_service_credential", "hub": "subscription_hub",
@@ -110,9 +110,8 @@ ARGS = {
 class Config:
     """What the init builds, from the bundle's variables. Nothing per app: apps register themselves through the API."""
 
-    catalog: str  # the hub pipelines' schema's catalog (and the silver tables', when they're the sources)
+    catalog: str  # the source's catalog (the silver tables', when they're the sources)
     schema: str  # the silver schema (names the silver tables when subscription_tables is `silver`)
-    hub_schema: str  # the hub pipelines' schema (the bundle creates it)
     project: str  # Lakebase project
     endpoint: str
     database: str
@@ -141,7 +140,7 @@ class Config:
         if not tables:  # none of your own: the hub reads the silver topics, <catalog>.<schema>.<source>
             tables = silver_tables(v["catalog"], v["schema"])
         return cls(
-            catalog=v["catalog"], schema=v["schema"], hub_schema=v["hub_schema"], project=v["registry_project"],
+            catalog=v["catalog"], schema=v["schema"], project=v["registry_project"],
             endpoint=v["registry_endpoint"], database=v["registry_database"], warehouse_id=v["warehouse_id"],
             api_app=v["api_app"], hub_credential=v["hub_credential"], tables=tables, hub=v["hub"],
             subscriber_group=v["subscriber_group"] or DEFAULT_GROUP, target=target, workspace=workspace or {},

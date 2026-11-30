@@ -154,16 +154,15 @@ def test_the_hub_is_one_definition_with_a_pipeline_per_tier():
     assert conf["hl7.subscriptions.tier"] == "realtime"
     assert "hl7.subscriptions.sources" not in conf, "one pipeline serves every source (the benchmark notes)"
     assert conf["pipelines.trigger.interval"] == "${var.hub_trigger_interval_seconds} seconds"
-    assert shared["schema"] == "${resources.schemas.hub.name}", "the bundle creates the schema"
+    assert shared["schema"] == "${var.hub_schema}", "an existing schema: the bundle creates none"
     assert conf["hl7.eh.service_credential"] == "${var.hub_service_credential}"
     assert deferred["configuration"].pop("hl7.subscriptions.tier") == "deferred"
     shared["configuration"].pop("hl7.subscriptions.tier")
     assert deferred["configuration"].pop("pipelines.trigger.interval") == "${var.hub_deferred_interval_seconds} seconds"
     shared["configuration"].pop("pipelines.trigger.interval")
     assert {k: v for k, v in deferred.items() if k != "name"} == {k: v for k, v in shared.items() if k != "name"}
-    (schema,) = _yaml("resources/hub/schema.yml")["resources"]["schemas"].values()
-    assert (schema["catalog_name"], schema["name"]) == ("${var.catalog}", "${var.hub_schema}")
-    assert _variables()["hub_schema"]["default"] == "hl7_subscriptions"
+    assert not (ROOT / "resources/hub/schema.yml").exists(), "the hub names the source's schema; it creates no schema"
+    assert _variables()["hub_schema"]["default"] == "${var.schema}", "the source's schema: no grant beyond reading it"
 
 
 def test_the_bundle_declares_every_variable_the_hub_definition_uses():
