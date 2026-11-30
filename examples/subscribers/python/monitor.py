@@ -1,4 +1,5 @@
-"""Dynamic patient monitoring (patient_rules.py), run from the repo root as an onboarded subscriber app:
+"""Dynamic patient monitoring (patient_rules.py), run from the repo root as a subscriber app (a service principal in
+the subscribers group, with ACCESS on its own credential; its destination settings register it, as subscriber.py's):
 
     uv run python examples/subscribers/python/monitor.py [file.properties] [--duration=600]
 
@@ -31,9 +32,19 @@ import api  # noqa: E402
 import eventhubs  # noqa: E402
 import notifications  # noqa: E402
 import patient_rules  # noqa: E402
-from hl7_subscriptions_client.api.subscriptions import cancel, get_connection, get_status, put_subscription  # noqa: E402
-from hl7_subscriptions_client.models import One  # noqa: E402
-from subscriber import api_url, bearer, duration, exit_with, first_line, settings, sign_in  # noqa: E402
+from hl7_subscriptions_client.api.subscriptions import cancel, get_status, put_subscription  # noqa: E402
+from hl7_subscriptions_client.models import Destination, One  # noqa: E402
+from subscriber import (  # noqa: E402
+    api_client,
+    connect,
+    destination,
+    duration,
+    exit_with,
+    first_line,
+    settings,
+    sign_in,
+    topic_tokens,
+)
 
 APPLY_EVERY = 1.0  # seconds: census changes in this window are one edit per rule
 WAIT_SECONDS = 60
@@ -44,8 +55,8 @@ class HubCantRun(Exception):
 
 
 class Monitor:
-    def __init__(self, client, template: str | None):
-        self.client, self.template = client, template
+    def __init__(self, client, destination: dict | None = None):
+        self.client, self.destination = client, destination  # the app's destination, sent with its first rule
         self.census = patient_rules.Census()
         self.lock = threading.Lock()
         self.applied = 0  # census version the hub runs
@@ -66,7 +77,10 @@ class Monitor:
                 if e.status != 404:
                     raise
             return None
-        body = One(sql=sql, template=self.template) if self.template else One(sql=sql)  # tier: realtime
+        body = One(sql=sql)  # tier: realtime
+        if self.destination:  # the first rule registers the destination; the API keeps it from then on
+            body.destination = Destination(topic=self.destination["topic"], credential=self.destination["credential"])
+            self.destination = None
         r = api.call(put_subscription, self.client, name=name, body=body)
         self.ids[r.subscription_id] = name
         return r
@@ -171,18 +185,13 @@ class Monitor:
 def main(argv: list[str]):
     cfg = settings(argv)
     workspace = sign_in(cfg)
-    client = api.connect(api_url(workspace, cfg), lambda: bearer(workspace))
-    try:
-        connection = api.call(get_connection, client)
-    except api.ApiError as e:
-        exit_with(6 if e.status in (403, 503) else 3, f"{e.code}: {e.message}")
-    template = cfg.get("monitor.template", patient_rules.TEMPLATE) or None
-    m = Monitor(client, template)
+    client = api_client(workspace, cfg)
+    m = Monitor(client, destination(cfg))
     base = {}
     try:
         for name, sql in patient_rules.BASE.items():
             base[name] = m.put(name, sql).revision
-            print(f"subscribed  {name} revision {base[name]}" + (f" (template {template})" if template else ""))
+            print(f"subscribed  {name} revision {base[name]}")
         for name, sql in patient_rules.patient_rules([]).items():
             m.put(name, sql)  # start with an empty census
     except api.ApiError as e:
@@ -198,7 +207,8 @@ def main(argv: list[str]):
 
     from confluent_kafka import Consumer
 
-    tokens = eventhubs.tokens_for(workspace, connection.credential, connection.token_scope)
+    connection = connect(client)  # how to read this app's topic: its registered destination, the bootstrap servers
+    tokens = topic_tokens(workspace, connection)  # from this app's own credential
     group = cfg.get("consumer.group") or f"{cfg.get('databricks.profile') or 'subscriber'}-monitor"
     consumer = Consumer(eventhubs.consumer_config(connection.bootstrap_servers, group, tokens))
     consumer.subscribe([connection.topic])

@@ -6,7 +6,7 @@ mirror's own (micro-batch) lag never affects the numbers:
     hop_ms = this topic's broker timestamp - the upstream topic's broker timestamp
     e2e_ms = this topic's broker timestamp - the raw topic's broker timestamp
 
-Resolution is about +/-16 ms (Event Hubs timestamp tick). See docs/latency.md.
+Resolution is about +/-16 ms (Event Hubs timestamp tick). See the latency notes.
 """
 
 from pyspark.sql import Column, DataFrame

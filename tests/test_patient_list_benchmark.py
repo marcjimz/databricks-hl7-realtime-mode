@@ -6,11 +6,19 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples/benchmarks"))
+import isolation  # noqa: E402
 import patient_lists as bench  # noqa: E402
 
 from hl7rt import matching, subscriptions  # noqa: E402
 from hl7rt.subscriptions import Rule  # noqa: E402
 from subscription_api.rules import MAX_SQL  # noqa: E402
+
+
+def test_the_virtual_app_is_registered_under_the_registrys_key_for_its_principal():
+    assert bench.ROLE == isolation.app_role(bench.APP) == "app_" + isolation.app_key("perf-bench")
+    assert bench.QUOTA >= 990, "seed 990 fills the hub's cap; the app's own quota mustn't stop it first"
+    source = Path(bench.__file__).read_text()
+    assert "allowed_sources" not in source and "templates" not in source, "no per-app platform state is seeded"
 
 
 def test_a_census_has_the_configured_size_and_share_of_patients_with_traffic():

@@ -25,8 +25,8 @@ def _resolve(value, variables):
 
 def _rtm_pipelines():
     variables = _bundle()["variables"]
-    for f in sorted((ROOT / "resources" / "pipelines").glob("*.yml")):
-        for name, spec in yaml.safe_load(f.read_text())["resources"]["pipelines"].items():
+    for f in sorted((ROOT / "resources" / "demo").glob("*.yml")):  # the hub (resources/hub) is micro-batch, not RTM
+        for name, spec in yaml.safe_load(f.read_text())["targets"]["dev"]["resources"].get("pipelines", {}).items():
             if str(spec.get("configuration", {}).get(RTM_KEY)).lower() == "true":
                 yield name, spec, variables
 

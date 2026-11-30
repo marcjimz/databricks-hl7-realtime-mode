@@ -4,6 +4,8 @@ MEMORY.md
 
 # Databricks
 .databricks/
+# Private environments: target blocks with a workspace's real values (databricks.yml shows the shape)
+targets/
 
 # Terraform: state, tfvars (your environment), and plans stay local, wherever the stack lives
 **/.terraform/

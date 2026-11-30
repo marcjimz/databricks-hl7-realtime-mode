@@ -104,13 +104,26 @@ def test_a_lane_is_the_tier_or_the_tier_and_its_sources():
     assert lane_of("deferred", ["silver_orders", "silver_diagnoses"]) == "deferred:silver_diagnoses,silver_orders"
 
 
+def test_a_hub_reading_every_configured_table_runs_in_its_tiers_lane():
+    from pyspark.sql.types import StringType, StructField, StructType
+
+    from hl7rt import subscriptions
+
+    try:
+        subscriptions.add_table_source("epic_realtime", StructType([StructField("patient_id", StringType())]))
+        assert lane_of("realtime", ["epic_realtime"]) == "realtime"
+        assert lane_of("realtime", list(SOURCES)) == f"realtime:{','.join(sorted(SOURCES))}"
+    finally:
+        subscriptions.reset_sources()
+
+
 # -- against the registry --------------------------------------------------------------------------------------------
 OBS = "silver_observations"
 
 
 def subscribe(conn, name, where="value_num > 6", fields=("patient_id", "value_num"), tier="realtime", source=OBS):
     return conn.run(
-        "SELECT subscription_api.subscribe(:n, :s, :q, :w, CAST(:f AS text[]), NULL, :tier)",
+        "SELECT subscription_api.subscribe(:n, :s, :q, :w, CAST(:f AS text[]), :tier)",
         n=name, s=source, q=f"SELECT {', '.join(fields)} FROM {source} WHERE {where}", w=where, f=list(fields),
         tier=tier,
     )[0][0]  # fmt: skip
@@ -155,10 +168,29 @@ def placed(reg):
 
 
 def test_edp_shared_reads_only_the_realtime_rules_of_its_own_apps(pg, rules):
+    from hl7rt import subscriptions
+
     rows, _ = placed(registry(pg))
     assert set(rows) == {rules["a"], rules["b"]}
     assert rows[rules["a"]].owner == "app_a" and rows[rules["a"]].rule.topic == "cat.subscribers.app-a"
-    assert rows[rules["a"]].rule.granted == frozenset({"patient_id", "value_num", "observation_cd_desc"})
+    assert rows[rules["a"]].rule.granted is None, "the registry keeps no per-app grant (Unity Catalog decided)"
+    (held,), _ = subscriptions.runnable([rows[rules["a"]].rule])
+    assert held.granted == frozenset(f.name for f in subscriptions.SOURCES[OBS]), "the hub holds it to its source"
+
+
+def test_a_captured_revision_records_the_sources_columns_as_its_grant(pg, rules):
+    reg = registry(pg)
+    rows, _ = placed(reg)
+    row = rows[rules["b"]]
+    reg.capture([(row.rule, row.owner)])  # as the engine does after runnable(); here the raw row, granted unset
+    owner = pg("owner")
+    (granted,) = owner.run("SELECT granted FROM subscription_registry.revisions WHERE hub = 'edp_shared' AND "
+                           "subscription_id = CAST(:s AS uuid) AND revision = :r", s=rules["b"],
+                           r=row.rule.revision)[0]  # fmt: skip
+    owner.close()
+    from hl7rt import subscriptions
+
+    assert set(granted) == {f.name for f in subscriptions.SOURCES[OBS]}
 
 
 def test_a_team_hub_reads_only_its_apps_realtime_rules_as_its_own_identity(pg, rules):
@@ -281,13 +313,16 @@ def test_heartbeat_and_progress_are_keyed_by_hub_tier_and_source(pg, rules):
 
 
 def test_a_revision_is_captured_once_as_it_ran(pg, rules):
+    from hl7rt import subscriptions
+
     reg = registry(pg)
     rows, _ = placed(reg)
     row = rows[rules["a"]]
-    reg.capture([(row.rule, row.owner)])
-    reg.capture([(row.rule, row.owner)])
+    (ran,), _ = subscriptions.runnable([row.rule])  # what the engine captures: granted filled in
+    reg.capture([(ran, row.owner)])
+    reg.capture([(ran, row.owner)])
     (got,) = reg.captured({rules["a"]: row.rule.revision})
-    assert got == (row.rule, row.owner)
+    assert got == (ran, row.owner)
     assert reg.captured({rules["a"]: 999}) == []
 
 

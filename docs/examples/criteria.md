@@ -136,4 +136,4 @@ a whole criteria tree becomes one rule on one source:
   (patients when there is one, else codes or points of care), never on the message type
   (`tests/test_subscriptions.py` checks each rule above).
 - **Their patient-specific subscriptions are rule edits.** A workflow that adds a patient on registration and removes
-  them on discharge edits the rule's `patient_id IN (...)` list (docs/subscriptions.md, "Dynamic patient rules").
+  them on discharge edits the rule's `patient_id IN (...)` list (see `examples/subscribers/python/monitor.py`, the patient monitor).

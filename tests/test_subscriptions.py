@@ -151,6 +151,19 @@ def test_notification_ids_are_stable_per_revision_and_source_record(observations
     assert ids(2) != ids(1)
 
 
+def test_a_rule_without_a_grant_is_held_to_its_sources_columns(observations):
+    """The registry keeps no per-app grant (Unity Catalog decided what the app reads when the API compiled its rule as
+    the app), so the hub holds a rule to its source's columns: anything else was written around the API."""
+    bare = rule("SELECT patient_id, units FROM silver_observations WHERE value_num > 1", granted=None)
+    assert bare.granted is None
+    (held,), failed = subscriptions.runnable([bare])
+    assert held.granted == frozenset(f.name for f in silver.OBSERVATION_SCHEMA) and not failed
+    assert sorted(n["payload"]["patient_id"] for n in delivered(observations, [bare])) == ["P1", "P2", "P3"]
+    elsewhere = Rule("u", "u", 1, "silver_nowhere", "value_num > 1", ["patient_id"], "t")  # not a source the hub knows
+    good, failed = subscriptions.runnable([elsewhere])
+    assert good == [] and failed["u"].startswith("FIELDS_DENIED")
+
+
 def test_the_hub_rechecks_each_rule_before_running_it(observations):
     ok = rule("SELECT patient_id FROM silver_observations WHERE value_num > 1")
     granted = frozenset({"patient_id", "value_num"})
@@ -183,6 +196,41 @@ def test_a_rule_that_fails_at_runtime_is_found_alone(spark, observations):
     errors = subscriptions.failing(records, [good, bad])
     assert list(errors) == ["bad"] and "CAST" in errors["bad"].upper()
     assert len(delivered(observations, [good])) == 3
+
+
+def test_a_failing_rule_among_many_is_found_in_a_few_jobs_not_one_per_rule(spark, observations, monkeypatch):
+    """160 expression rules once cost a batch 39 s of culprit search, one Spark job per rule, with every app's
+    deliveries waiting behind it (dev, 2026-11-29). Bisection: about 2 log2(N) jobs."""
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    rules = [rule(f"SELECT patient_id FROM silver_observations WHERE value_num > {i}", sid=f"ok{i}") for i in range(63)]
+    rules.insert(41, rule("SELECT patient_id FROM silver_observations WHERE units > 1", sid="bad"))
+    records = subscriptions.events(observations, "silver_observations")
+    cls, jobs = type(records), []
+    collect = cls.collect
+    monkeypatch.setattr(cls, "collect", lambda self: jobs.append(1) or collect(self))
+
+    errors = subscriptions.failing(records, rules)
+    assert list(errors) == ["bad"] and "CAST" in errors["bad"].upper()
+    assert len(jobs) <= 1 + 2 * 6, f"{len(jobs)} jobs for 64 rules"
+
+
+def test_the_rules_placed_since_the_last_good_batch_are_suspected_first(spark, observations, monkeypatch):
+    """A batch fails when a rule arrives far more often than when the data changes: the fresh rule is tried alone, then
+    one job confirms the rest. Two jobs, not a bisection."""
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    rules = [rule(f"SELECT patient_id FROM silver_observations WHERE value_num > {i}", sid=f"ok{i}") for i in range(63)]
+    bad = rule("SELECT patient_id FROM silver_observations WHERE units > 1", sid="bad")
+    rules.insert(17, bad)
+    records = subscriptions.events(observations, "silver_observations")
+    cls, jobs = type(records), []
+    collect = cls.collect
+    monkeypatch.setattr(cls, "collect", lambda self: jobs.append(1) or collect(self))
+
+    errors = subscriptions.failing(records, rules, suspects=[bad])
+    assert list(errors) == ["bad"] and len(jobs) == 2, f"{len(jobs)} jobs"
+    jobs.clear()
+    assert subscriptions.failing(records, rules, suspects=[rules[0]]) == errors, "an innocent suspect: bisection"
+    assert len(jobs) <= 2 + 2 * 6
 
 
 def test_no_rules_means_no_output(observations):
@@ -315,10 +363,13 @@ def test_a_record_matches_an_indexed_rule_once_even_if_several_values_could_inde
 
 
 def test_the_api_accepts_exactly_the_hubs_sources():
-    """The API checks rules without importing the hub (its own deploy), so its source list is kept in step here."""
+    """The API checks rules without importing the hub (its own deploy), so its source list is kept in step here: the
+    silver topics, or the Delta tables both are given instead (hub hl7.subscriptions.tables, API HL7_SOURCE_TABLES)."""
     from subscription_api import rules
 
-    assert set(subscriptions.SOURCES) == rules.SOURCES
+    assert set(subscriptions.SILVER) == rules.SOURCES == rules.sources("")
+    spec = "cat.epic.epic_realtime, cat.lab.Lab_Feed"
+    assert rules.sources(spec) == set(subscriptions.table_sources(spec)) == {"epic_realtime", "lab_feed"}
 
 
 def test_the_index_key_is_the_most_selective_equality_not_the_first():
@@ -381,7 +432,7 @@ def test_the_converted_customer_criteria_are_simple_and_indexed():
 
 def test_the_read_plan_does_not_grow_with_a_patient_list(observations):
     """Simple rules aren't in the batch's plan at all: the driver matches them (a 1.2 M-row broadcast index once made
-    every batch re-ship it; docs/SCALABILITY.md). The read renders the fields they select, whatever their lists."""
+    every batch re-ship it; the benchmark notes). The read renders the fields they select, whatever their lists."""
 
     def plan(n):
         patients = ["P1"] + [f"MRN{i:06d}" for i in range(n)]

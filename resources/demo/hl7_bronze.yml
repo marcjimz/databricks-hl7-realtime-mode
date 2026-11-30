@@ -1,0 +1,25 @@
+# Hot path, bronze — Real-Time Mode (serverless, GA): raw_hl7 -> bronze_hl7 topics. One RTM flow per pipeline.
+# Owner's demo: declared under the dev target only (a customer target never deploys it).
+targets:
+  dev:
+    resources:
+      pipelines:
+        hl7_bronze:
+          name: hl7rt-${bundle.target}-hl7-bronze
+          catalog: ${var.catalog}
+          schema: ${resources.schemas.hl7.name}
+          serverless: true
+          continuous: true
+          root_path: ../../src
+          libraries:
+            - glob:
+                include: ../../src/pipelines/hl7_bronze/**
+          configuration:
+            spark.databricks.streaming.realTimeMode.enabled: "true"
+            hl7.rtm.trigger_interval: ${var.rtm_trigger_interval}
+            hl7.rtm.max_partitions: ${var.rtm_max_partitions}
+            hl7.eh.namespace: ${var.eh_namespace}
+            hl7.eh.service_credential: ${var.eh_service_credential}
+            hl7.kafka.starting_offsets: ${var.kafka_starting_offsets}
+            hl7.topics.raw: ${var.hl7_raw_topic}
+            hl7.topics.bronze: ${var.hl7_bronze_topic}

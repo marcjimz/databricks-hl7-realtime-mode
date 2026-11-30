@@ -70,8 +70,69 @@ class AppTest {
         assertFalse(App.isServicePrincipal(null));
     }
 
+    // --- Who runs it: a service principal by default, a person only with identity=user (the Python example's sign_in)
+    private static final String SP = "00000000-0000-4000-8000-000000000001";
+
+    @Test
+    void aPersonIsRefusedUnlessIdentityIsUser() {
+        assertEquals("signed in as someone@example.com, not a service principal: check profile me "
+                + "(to run as yourself, set identity=user)", App.identityProblem("service_principal", "someone@example.com", "me"));
+        assertNull(App.identityProblem("user", "someone@example.com", ""), "identity=user: a person may");
+        assertEquals("signed in as " + SP + ", a service principal, but identity=user (drop identity=user)",
+                App.identityProblem("user", SP, ""), "explicit both ways");
+        assertNull(App.identityProblem("service_principal", SP, ""));
+    }
+
+    @Test
+    void identityIsAServicePrincipalUnlessSetToUser() {
+        var p = new java.util.Properties();
+        assertEquals("service_principal", App.identity(p), "the default");
+        p.setProperty("identity", " user ");
+        assertEquals("user", App.identity(p));
+        p.setProperty("identity", "person");
+        assertThrows(IllegalArgumentException.class, () -> App.identity(p));
+    }
+
+    @Test
+    void aServicePrincipalsProfileIsOAuthM2mOnlyAndAUsersSignsInItsOwnWay() {
+        var p = new java.util.Properties();
+        p.setProperty("databricks.profile", "me");
+        assertEquals("oauth-m2m", App.signInConfig(p).getAuthType());
+        p.setProperty("identity", "user");
+        assertEquals("me", App.signInConfig(p).getProfile());
+        assertNull(App.signInConfig(p).getAuthType(), "a user's profile signs in its own way (databricks-cli, U2M)");
+        var ambient = App.signInConfig(new java.util.Properties());
+        assertNull(ambient.getProfile(), "no profile: the ambient identity");
+        assertNull(ambient.getAuthType());
+    }
+
     @Test
     void theApiIsHttpsOnly() {
         assertThrows(IllegalArgumentException.class, () -> Api.connect("http://example.com", () -> "t"));
+    }
+
+    // --- The destination: both settings or neither (the Python example's destination()) -----------------------------
+    @Test
+    void theDestinationIsBothSettingsOrNeither() {
+        var p = new java.util.Properties();
+        assertNull(App.destination(p), "none: the API keeps the one declared before");
+        p.setProperty("destination.topic", " cat.subscribers.my-app ");
+        assertThrows(IllegalArgumentException.class, () -> App.destination(p), "one without the other is a mistake");
+        p.setProperty("destination.credential", "sub_my_app_eventhubs");
+        var d = App.destination(p);
+        assertEquals("cat.subscribers.my-app", d.getTopic());
+        assertEquals("sub_my_app_eventhubs", d.getCredential());
+        assertEquals(List.of("destination.topic", "destination.credential"), App.DESTINATION_SETTINGS);
+    }
+
+    @Test
+    void theDeclareBodyCarriesTheDestinationOnlyWhenGiven() {
+        var rules = new java.util.LinkedHashMap<String, String>();
+        rules.put("k", "SELECT patient_id FROM silver_observations WHERE value_num > 6");
+        assertNull(Api.declared(rules).getDestination());
+        assertNull(Api.declared(rules, null).getDestination(), "registered: the API has it");
+        var d = Api.declared(rules, new com.databricks.hl7.subscriber.api.model.Destination().topic("t").credential("c"));
+        assertEquals("t", d.getDestination().getTopic());
+        assertEquals(1, d.getSubscriptions().size());
     }
 }

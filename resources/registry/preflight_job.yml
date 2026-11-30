@@ -1,0 +1,27 @@
+# The preflight: can the subscription hub run in this workspace, over this source? Read-only (it creates, changes, and
+# starts nothing; prints no row values): the source table, Lakebase, Databricks Apps, the warehouse, the service
+# credential, network to Event Hubs and PyPI, your grants and the subscribers group's, and the API's compile as you. Its
+# verdict suggests subscription_table_offset / _ts for the target. `make preflight TARGET=<target>`; read the run's output.
+resources:
+  jobs:
+    preflight:
+      name: hl7rt-${bundle.target}-preflight
+      max_concurrent_runs: 1
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "3"
+      tasks:
+        - task_key: preflight
+          environment_key: default
+          notebook_task:
+            notebook_path: ${workspace.file_path}/infra/preflight.py
+            base_parameters:
+              source_table: ${var.subscription_tables}
+              subscriptions_catalog: ${var.catalog}
+              eventhubs_namespace: ${var.eh_namespace}
+              eventhubs_credential: ${var.hub_service_credential}
+              warehouse: ${var.warehouse}
+              subscriber_group: ${var.subscriber_group}
+              show_msg_types: "yes"
+              max_scan_gb: "50"

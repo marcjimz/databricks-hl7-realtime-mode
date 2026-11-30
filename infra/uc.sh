@@ -94,7 +94,9 @@ fi
 credential "${CATALOG}_eventhubs" SERVICE
 echo "pipelines and generators reach Event Hubs with service credential ${CATALOG}_eventhubs (you own it)"
 
-# Subscriber apps (terraform var subscriber_apps): one credential per app, usable only by that app's service principal.
+# Subscriber apps (terraform var subscriber_apps): one credential per app, usable only by that app's service principal,
+# which mints its own Event Hubs token from it (self-service: the app declares it as its destination's credential; the
+# Subscription API holds ACCESS on none of them).
 terraform -chdir=infra/azure output -json subscriber_apps | python3 -c '
 import sys, json
 for app, a in json.load(sys.stdin).items():

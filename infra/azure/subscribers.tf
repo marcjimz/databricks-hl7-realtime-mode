@@ -1,4 +1,4 @@
-# Subscriber apps (see docs/subscriptions.md). Each app brings its own Databricks service principal; this gives it:
+# Subscriber apps (see docs/integration.md). Each app brings its own Databricks service principal; this gives it:
 #   - its own hub <catalog>.subscribers.<app>, where the subscription hub delivers its notifications,
 #   - its own access connector (managed identity) with Data Receiver on that hub only, so its UC service credential
 #     (`make uc`: sub_<app>_eventhubs, ACCESS granted to the SP) can't read gold or any other app's hub.

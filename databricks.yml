@@ -1,22 +1,27 @@
-# HL7 on Spark Real-Time Mode. All environment settings are variables; see README.md.
-# No `mode: development`: it turns off `continuous`, which Real-Time Mode needs.
+# The subscription hub: one bundle. Everything it deploys is under resources/ (the hub pipelines, the Subscription API,
+# the Lakebase registry and its init job, the preflight job); the owner's HL7 demo (resources/demo/) deploys on the dev
+# target only. An environment is a target: copy `example` below, name it, fill in the values (README.md).
+# No `mode: development`: it turns off `continuous`, which the hub and the demo's Real-Time Mode pipelines need.
 
 bundle:
   name: hl7_realtime
 
 include:
   - resources/**/*.yml
-  - hub/resources/*.yml  # the subscription hub, shared with hub/databricks.yml (a team's own hub); here: edp_shared
+  - targets/*.yml  # private environments (gitignored): the same target blocks as below, out of git
 
-# Pipelines only need src/; examples (including the Java subscriber), Terraform, and the team hub bundle stay local.
+# The pipelines, the App, and the init job need src/ and infra/registry.py + infra/preflight.py. Terraform (the
+# owner's dev sandbox) and the examples stay local.
 sync:
   exclude:
     - examples/**
-    - infra/**
-    - hub/**
+    - infra/azure/**
+    - infra/fabric/**
+    - docs/**
+    - tests/**
 
 artifacts:
-  hl7rt:
+  hl7rt: # the demo's generators (python_wheel_task); nothing else needs the wheel
     type: whl
     build: uv build --wheel --out-dir .build
     path: .
@@ -24,34 +29,30 @@ artifacts:
       - source: .build/hl7rt-*.whl
 
 variables:
-  # Unity Catalog
+  # -- The source apps subscribe to: a streaming table, or the silver topics --------------------------------------------
   catalog:
-    description: Existing catalog for all tables.
+    description: Unity Catalog catalog of the source (the silver tables, when the source is the silver topics). The deployer needs USE CATALOG on it, and nothing is created in it.
+  hub_schema:
+    description: An existing schema in catalog that the hub pipelines name as their target (a pipeline must name one; the hubs create nothing in it). Default the source's schema, so reading the source is the only grant the deployer needs; for a table source, set it to the table's schema.
+    default: ${var.schema}
+  subscription_tables:
+    description: Streaming (Delta) tables apps subscribe to, a comma list of <catalog>.<schema>.<table>; each is a source named after its table (rules say FROM <table>). `silver` (the default) means none, so the hub reads the silver topics below.
+    default: silver
+  subscription_table_partition:
+    description: SQL expression over a table source's columns giving each row's partition, an int.
+    default: "0"
+  subscription_table_offset:
+    description: SQL expression giving each row's stable 64-bit offset, unique within its partition (notification IDs are built from it). xxhash64 of a column unique per row, so a replayed row gets the same ID; the preflight job suggests one.
+    default: xxhash64(msg_id)
+  subscription_table_ts:
+    description: SQL expression giving each row's source timestamp (the notifications' source_ts).
+    default: _ingested_at
+  subscription_table_max_files:
+    description: Most new files the hub reads per micro-batch per table source (it holds a batch in memory).
+    default: "100"
   schema:
-    description: Schema for all tables (created by the bundle).
+    description: Schema of the silver topics and tables (the demo creates it); only names the topics when subscription_tables is `silver`.
     default: hl7_realtime
-
-  warehouse_id:
-    description: SQL warehouse for the dashboard (look it up by name per target).
-
-  # Event Hubs (Kafka endpoint)
-  eh_namespace:
-    description: Event Hubs namespace name (terraform output `eh_namespace`). Bootstrap is <namespace>.servicebus.windows.net:9093.
-  eh_service_credential:
-    description: Unity Catalog service credential for Event Hubs (Entra ID via the access connector; `make uc` creates it).
-    default: ${var.catalog}_eventhubs
-
-  # Topics
-  # Topic = the Delta table it lands in: <catalog>.<schema>.<table>
-  epic_json_topic:
-    description: Topic carrying the existing Epic JSON feed (pre-parsed by the outside system).
-    default: ${var.catalog}.${var.schema}.epic_near_realtime_json_from_eventhub
-  hl7_raw_topic:
-    description: Raw HL7 v2 messages from the source system (one message per record).
-    default: ${var.catalog}.${var.schema}.raw_hl7
-  hl7_bronze_topic:
-    description: Bronze, the raw message plus MSH envelope and raw-topic lineage.
-    default: ${var.catalog}.${var.schema}.bronze_hl7
   hl7_silver_messages_topic:
     description: Silver, one record per message (header, patient, visit, raw payload).
     default: ${var.catalog}.${var.schema}.silver_messages
@@ -70,49 +71,82 @@ variables:
   hl7_silver_documents_topic:
     description: Silver, one record per MDM document (type, ID, status, text).
     default: ${var.catalog}.${var.schema}.silver_documents
-  hl7_quarantine_topic:
-    description: Messages that could not be silvered, with the reason.
-    default: ${var.catalog}.${var.schema}.quarantine_hl7
 
-  # Real-Time Mode (hot path)
-  rtm_trigger_interval:
-    description: RTM checkpoint interval (pipelines.trigger.interval). Each boundary pauses a hop ~2 s on Azure; see docs/latency.md.
-    default: 15 minutes
-  rtm_max_partitions:
-    description: Kafka reader tasks per RTM flow (maxPartitions). Fixed on the GA channel; match the hub partition count.
-    default: "4"
-  # Kafka source behavior
-  kafka_starting_offsets:
-    description: Where a new checkpoint starts reading (latest | earliest).
-    default: latest
-  kafka_max_offsets_per_trigger:
-    description: Micro-batch cap for the Epic JSON (non-RTM) pipeline.
-    default: "50000"
+  # -- Event Hubs: the apps' topics (the subscribers' namespace) ---------------------------------------------------------
+  eh_namespace:
+    description: Event Hubs namespace holding the apps' topics (bootstrap <namespace>.servicebus.windows.net:9093).
+  eh_service_credential:
+    description: UC service credential the hub writes the apps' topics with (its access connector has Event Hubs Data Sender on the namespace; the deployer needs ACCESS on it).
+    default: ${var.catalog}_eventhubs
+  hub_service_credential:
+    description: The hub pipelines' credential (defaults to eh_service_credential).
+    default: ${var.eh_service_credential}
 
-  # Subscription hub (Lakebase registry; infra/registry.py creates it)
-  registry_project:
-    description: Lakebase project holding the subscription registry.
-    default: hl7-subscriptions
-  registry_endpoint:
-    description: Lakebase endpoint the hub connects to.
-    default: projects/${var.registry_project}/branches/production/endpoints/primary
-  registry_database:
-    description: Postgres database with the registry schemas.
-    default: databricks_postgres
+  # -- The Subscription API (a Databricks App) --------------------------------------------------------------------------
   subscription_api_app:
-    description: Name of the Subscription API app (Databricks App names are at most 30 characters).
+    description: Name of the Subscription API App (at most 30 characters).
     default: hl7-subscriptions-${bundle.target}
+  warehouse:
+    description: Serverless SQL warehouse (by name) the API compiles rules on, as each caller.
+    default: Serverless Starter Warehouse
+  warehouse_id:
+    description: The warehouse's ID (looked up by name).
+    lookup:
+      warehouse: ${var.warehouse}
   app_min_instances:
-    description: Subscription API instances (horizontal scaling). Equal to app_max_instances unless autoscaling is enabled.
+    description: Subscription API instances. Equal to app_max_instances unless load-based autoscaling is enabled.
     default: 2
   app_max_instances:
     description: Subscription API instances (maximum).
     default: 2
+  subscriber_group:
+    description: The group whose members may subscribe (SELECT on the sources, CAN USE on the App and the warehouse, the databricks-sql-access entitlement); the API's guide names it.
+    default: hl7-subscribers
+  app_viewers:
+    description: Group granted CAN_USE on the App, so anyone can open its guide and ask /connection what's missing (safe - rules compile as the caller). `users` is every workspace user.
+    default: users
+  app_rule_quota:
+    description: Enabled rules per app (its quota, under the hub's cap of 2,000).
+    default: "200"
+  app_recheck_seconds:
+    description: How often (seconds) the API compiles a caller's access to its sources again, revoking rules it can no longer compile.
+    default: "600"
+
+  # -- The registry (Lakebase; resources/registry) ----------------------------------------------------------------------
+  registry_project:
+    description: Lakebase project holding the subscription registry (the bundle creates it; one per target in a workspace).
+    default: hl7-subscriptions
+  registry_endpoint:
+    description: Lakebase endpoint the API and the hubs connect to.
+    default: projects/${var.registry_project}/branches/production/endpoints/primary
+  registry_database:
+    description: Postgres database with the registry schemas (the project's default database).
+    default: databricks_postgres
+  registry_database_id:
+    description: The database's control-plane ID (the default database's).
+    default: databricks-postgres
+  registry_min_cu:
+    description: The registry's compute, minimum CU (it scales to zero after registry_suspend_timeout).
+    default: "0.5"
+  registry_max_cu:
+    description: The registry's compute, maximum CU.
+    default: "1"
+  registry_suspend_timeout:
+    description: Idle time before the registry's compute suspends.
+    default: 300s
+  deployer_service_principal:
+    description: Application ID of a service principal to pin a target's jobs and pipelines to (run_as). Empty, the deployer runs them.
+    default: ""
+
+  # -- The hub pipelines (resources/hub) ---------------------------------------------------------------------------------
+  subscription_hub:
+    description: The hub's name in the registry (src/registry/registry.sql seeds it; apps register on it).
+    default: edp_shared
   hub_rules_per_projection:
-    description: Rules the subscription hub evaluates per projection (see docs/SCALABILITY.md for how it was chosen).
+    description: Rules the hub evaluates per Spark projection (rules that aren't plain filters).
     default: 200
   hub_max_records_per_batch:
-    description: Most silver records the subscription hub reads per micro-batch per source (it holds a batch in memory).
+    description: Most records the hub reads per micro-batch per source (it holds a batch in memory).
     default: 20000
   hub_trigger_interval_seconds:
     description: Trigger interval of the realtime hub, in seconds. Unset, SDP's streaming default (4 s) is most of delivery.
@@ -120,29 +154,41 @@ variables:
   hub_deferred_interval_seconds:
     description: Trigger interval of the deferred-tier hub (subscriptions with tier deferred, e.g. billing), in seconds.
     default: 60
-  # The hub this bundle deploys (hub/resources/subscription_hub.yml): edp_shared, the platform's, which serves every
-  # app not assigned to a team hub and runs every app's deferred rules. Team hubs deploy the same file from hub/.
-  subscription_hub:
-    description: The platform's subscription hub (src/registry/registry.sql seeds it; terraform's default for apps).
-    default: edp_shared
-  hub_service_credential:
-    description: The UC service credential edp_shared reads silver and writes the apps' topics with (namespace-wide).
-    default: ${var.eh_service_credential}
-  hub_schema:
-    description: The hub pipelines' target schema (they write no tables).
-    default: ${var.schema}
   hub_registry_connections:
-    description: Lakebase connections a hub pipeline keeps for its batches (one per thread exhausted the registry in a 50-app benchmark).
+    description: Lakebase connections a hub pipeline keeps for its batches.
     default: "4"
   hub_on_failure:
-    description: What a hub does when an app's topic refuses writes. park = keep the app's notifications in the registry
-      and deliver them in order once it's back, while the other apps go on; block = wait for it (one app per hub only).
+    description: When an app's topic refuses writes. park = keep its notifications in the registry and deliver them in order once it's back, while the other apps go on; block = wait for it (one app per hub only).
     default: park
-  registry_catalog:
-    description: The registry database in Unity Catalog (registered by make registry), read by the subscriptions dashboard.
-    default: ${var.catalog}_registry
 
-  # Generators
+  # -- The owner's HL7 demo (resources/demo; dev only) -------------------------------------------------------------------
+  epic_json_topic:
+    description: Topic carrying the existing Epic JSON feed (pre-parsed by the outside system).
+    default: ${var.catalog}.${var.schema}.epic_near_realtime_json_from_eventhub
+  hl7_raw_topic:
+    description: Raw HL7 v2 messages from the source system (one message per record).
+    default: ${var.catalog}.${var.schema}.raw_hl7
+  hl7_bronze_topic:
+    description: Bronze, the raw message plus MSH envelope and raw-topic lineage.
+    default: ${var.catalog}.${var.schema}.bronze_hl7
+  hl7_quarantine_topic:
+    description: Messages that could not be silvered, with the reason.
+    default: ${var.catalog}.${var.schema}.quarantine_hl7
+  rtm_trigger_interval:
+    description: Real-Time Mode checkpoint interval (pipelines.trigger.interval). Each boundary pauses a hop ~2 s on Azure.
+    default: 15 minutes
+  rtm_max_partitions:
+    description: Kafka reader tasks per RTM flow (maxPartitions). Fixed on the GA channel; match the hub partition count.
+    default: "4"
+  kafka_starting_offsets:
+    description: Where a new checkpoint starts reading (latest | earliest).
+    default: latest
+  kafka_max_offsets_per_trigger:
+    description: Micro-batch cap for the Epic JSON (non-RTM) pipeline.
+    default: "50000"
+  registry_catalog:
+    description: The registry database registered in Unity Catalog (dev only), read by the subscriptions dashboard.
+    default: ${var.catalog}_registry
   generator_rate:
     description: Events per second from the synthetic generators.
     default: "200"
@@ -151,12 +197,33 @@ variables:
     default: "6"
 
 targets:
-  # Azure Databricks workspace from infra/azure. The Makefile sets the host (DATABRICKS_HOST), `catalog`, and
-  # `eh_namespace` from Terraform outputs, so a weekly rebuild needs no edits here.
+  # The owner's dev sandbox (infra/azure). The Makefile sets the host, `catalog`, and `eh_namespace` from Terraform
+  # outputs for this target only, so a weekly rebuild needs no edits here. The demo (resources/demo) deploys here only.
   dev:
     default: true
-    variables:
-      warehouse_id:
-        lookup:
-          warehouse: Serverless Starter Warehouse
 
+  # An environment of your own: copy this block, name it (`prod`, `test`...), fill in the <values>, then
+  #   make preflight TARGET=<name> [PROFILE=<cli profile>]    read-only checks, suggests the table settings
+  #   make setup     TARGET=<name> [PROFILE=<cli profile>]    first time; afterwards: make deploy
+  # The deployer owns the Lakebase registry project: to run as a service principal, deploy AS it (PROFILE=) and pin run_as.
+  example:
+    workspace:
+      host: https://adb-<workspace-id>.<n>.azuredatabricks.net
+    # run_as:
+    #   service_principal_name: ${var.deployer_service_principal}
+    variables:
+      # deployer_service_principal: <application id>
+      catalog: <catalog>
+      # The source: a streaming table (comma list), or `silver` to read the silver topics named above
+      subscription_tables: <catalog>.<schema>.epic_realtime
+      hub_schema: <schema>  # the source table's schema: the hub pipelines name it as their target and create nothing in it
+      subscription_table_offset: xxhash64(msg_id)
+      subscription_table_ts: _ingested_at
+      eh_namespace: <the subscribers' Event Hubs namespace>
+      eh_service_credential: <UC service credential with Event Hubs Data Sender on it>
+      warehouse: <serverless SQL warehouse name>
+      registry_project: hl7-subscriptions-example
+      subscription_api_app: hl7-subscriptions-example
+      subscriber_group: hl7-subscribers
+      app_min_instances: 1
+      app_max_instances: 1

@@ -1,0 +1,9 @@
+# Owner's demo: declared under the dev target only (a customer target never deploys it).
+targets:
+  dev:
+    resources:
+      schemas:
+        hl7:
+          catalog_name: ${var.catalog}
+          name: ${var.schema}
+          comment: HL7 on Spark Real-Time Mode — Delta mirrors of every layer topic.

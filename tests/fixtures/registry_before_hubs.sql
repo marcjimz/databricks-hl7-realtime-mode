@@ -94,7 +94,7 @@ CREATE TABLE IF NOT EXISTS subscription_registry.hub_heartbeat (
   rules         int NOT NULL
 );
 
--- Written by the hub per micro-batch: where the time goes (milliseconds per phase), for docs/SCALABILITY.md.
+-- Written by the hub per micro-batch: where the time goes (milliseconds per phase), for the benchmark notes.
 CREATE TABLE IF NOT EXISTS subscription_registry.hub_progress (
   source     text NOT NULL,
   batch_id   bigint NOT NULL,

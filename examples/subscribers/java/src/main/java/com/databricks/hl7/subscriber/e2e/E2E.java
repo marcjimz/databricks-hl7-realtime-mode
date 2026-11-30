@@ -6,6 +6,7 @@ import com.databricks.hl7.subscriber.api.SubscriptionsApi;
 import com.databricks.hl7.subscriber.api.client.ApiException;
 import com.databricks.hl7.subscriber.api.model.Accepted;
 import com.databricks.hl7.subscriber.api.model.Connection;
+import com.databricks.hl7.subscriber.api.model.Destination;
 import com.databricks.hl7.subscriber.api.model.Heartbeat;
 import com.databricks.hl7.subscriber.api.model.Notification;
 import com.databricks.hl7.subscriber.api.model.One;
@@ -24,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.Predicate;
@@ -35,7 +37,7 @@ import org.apache.kafka.common.errors.AuthorizationException;
 /**
  * End-to-end checks against the live Subscription API, hub, and Event Hubs, as this app's service principal: the same
  * 26 checks as the Python example's e2e.py. Every check has an input, an expected result, and the actual result; the run
- * prints them as a table and exits 1 if any fails (a skipped check doesn't fail it).
+ * prints them as a table and exits 1 if any fails. A check whose setting isn't given is a SKIP row, never silence.
  *
  * <pre>
  *   java -jar examples/subscribers/java/target/hl7-subscriber.jar --e2e                  (local, with the SP's profile)
@@ -44,33 +46,43 @@ import org.apache.kafka.common.errors.AuthorizationException;
  *
  * It only uses subscriptions named e2e-* (one at a time; every one still enabled is cancelled at the end) and its own
  * consumer group, so it leaves the app's own subscriptions alone. It runs the same whichever hub serves the app
- * (edp_shared, or a team's own): the API names it, and the heartbeat check reads that hub's. Settings (written by
- * `make registry`): e2e.forbidden_credential, e2e.forbidden_topic, e2e.own_topic, e2e.base_schema, e2e.data_api_url.
+ * (edp_shared, or a team's own): the API names it, and the heartbeat check reads that hub's. Self-service: the app's
+ * destination (destination.topic, destination.credential) registers it on its first run; what it may read is its own
+ * Unity Catalog grants, read from /connection. Settings (`make registry` writes them on dev): e2e.forbidden_credential,
+ * e2e.forbidden_topic, e2e.taken_topic, e2e.forbidden_table, e2e.own_topic, e2e.data_api_url.
  */
 public final class E2E {
     private static final Duration WAIT = Duration.ofMinutes(3);
-    static final List<String> SOURCES = List.of("silver_encounters", "silver_observations", "silver_orders",
-            "silver_diagnoses", "silver_documents");
     /** Every subscription name the checks register. */
     static final List<String> NAMES = List.of("e2e-potassium", "e2e-ok", "e2e-refused");
+    /** Databricks' words for a table you can't read. */
+    static final List<String> DATABRICKS_DENIES = List.of("INSUFFICIENT_PERMISSIONS", "TABLE_OR_VIEW_NOT_FOUND");
+    /** A table no source is. */
+    static final String OTHER_CATALOG = "another_catalog.another_schema.silver_observations";
 
     /** The rule the checks register, and its change. */
     record Rules(String good, String changed) { }
 
     /**
-     * Potassium by the test's name if the app may read that column, else by its LOINC code (e.g. under the
-     * ed-respiratory-monitoring template).
+     * The app reads the source as itself (its own grants), so the rule needs no variant: a column it may not read is
+     * Databricks' own refusal.
      */
-    static Rules potassium(List<String> fields) {
-        String test = fields == null || fields.isEmpty() || fields.contains("observation_cd_desc")
-                ? "observation_cd_desc = 'Potassium'" : "alt_observation_cd = '2823-3'";
+    static Rules potassium() {
+        String test = "observation_cd_desc = 'Potassium'";
         return new Rules("SELECT patient_id, value_num FROM silver_observations WHERE " + test + " AND value_num >= 6.5",
                 "SELECT patient_id, value_num, units FROM silver_observations WHERE " + test + " AND value_num >= 7.0");
     }
 
-    /** A silver source this app isn't granted (the first), or null if it's granted all of them. */
-    static String ungrantedSource(List<String> sources) {
-        return SOURCES.stream().filter(s -> sources == null || !sources.contains(s)).findFirst().orElse(null);
+    /**
+     * The first source /connection says this app can't read, with Databricks' error class for it; null when every
+     * source compiles as the app.
+     */
+    static Map.Entry<String, String> ungrantedSource(Map<String, String> access) {
+        if (access == null) return null;
+        for (var e : new TreeMap<>(access).entrySet()) {
+            if (!"ok".equals(e.getValue())) return e;
+        }
+        return null;
     }
 
     /** The e2e-* subscriptions still enabled. */
@@ -96,18 +108,17 @@ public final class E2E {
     private final List<Check> checks = new ArrayList<>();
     private final WorkspaceClient workspace;
     private final SubscriptionsApi api;
-    private final Connection connection;
     private final Properties cfg;
+    private Connection connection;  // GET /api/v1/connection, once the app is registered (check 2)
 
-    E2E(WorkspaceClient workspace, SubscriptionsApi api, Connection connection, Properties cfg) {
+    E2E(WorkspaceClient workspace, SubscriptionsApi api, Properties cfg) {
         this.workspace = workspace;
         this.api = api;
-        this.connection = connection;
         this.cfg = cfg;
     }
 
-    public static int run(WorkspaceClient workspace, SubscriptionsApi api, Connection connection, Properties cfg) {
-        var e2e = new E2E(workspace, api, connection, cfg);
+    public static int run(WorkspaceClient workspace, SubscriptionsApi api, Properties cfg) {
+        var e2e = new E2E(workspace, api, cfg);
         try {
             e2e.all();
         } catch (Exception e) {
@@ -144,35 +155,73 @@ public final class E2E {
         return v == null || v.isBlank() ? null : v.trim();
     }
 
-    private void all() throws Exception {
-        String me = workspace.currentUser().me(new MeRequest()).getUserName();
-        record("Sign in", "profile " + cfg.getProperty("databricks.profile", "(ambient identity)"), "a service principal", me,
-                App.isServicePrincipal(me));
+    /**
+     * Check 1. True if the checks can go on: they're a service principal's, so as a person (identity=user) this one
+     * fails and says so, and the run stops.
+     */
+    boolean signedIn(String me) {
+        boolean sp = App.isServicePrincipal(me);
+        record("Sign in", "profile " + cfg.getProperty("databricks.profile", "(ambient identity)"), "a service principal",
+                sp ? me : me + ": a user (--e2e runs as a service principal)", sp);
+        return sp;
+    }
 
-        // Isolation on Event Hubs and the registry: only this app's own credential and hub, read-only; no way around the API.
-        String own = setting("e2e.own_topic");
-        record("Connection from the API", "GET /api/v1/connection", "this app's own topic and credential",
-                connection.getTopic() + " via " + connection.getCredential() + " @ " + connection.getBootstrapServers(),
-                (own == null || own.equals(connection.getTopic())) && connection.getCredential() != null);
+    /**
+     * GET /connection, after registering this app's destination (its settings') if the API has none on file yet: a
+     * caller with no destination has no rules, so declaring an empty set with it cancels nothing.
+     */
+    Connection connect(Destination dest) throws ApiException {
+        Connection conn = api.getConnection();
+        if (conn.getTopic() == null && dest != null) {
+            api.declare(Api.declared(Map.of(), dest));
+            conn = api.getConnection();
+        }
+        return conn;
+    }
+
+    private void all() throws Exception {
+        if (!signedIn(workspace.currentUser().me(new MeRequest()).getUserName())) return;
+
+        // Self-service registration, then isolation on Event Hubs and the registry: only this app's own topic, read with
+        // its own credential, read-only; no way around the API.
+        Destination dest = App.destination(cfg);
+        connection = connect(dest);
+        String own = setting("e2e.own_topic") != null ? setting("e2e.own_topic") : dest == null ? null : dest.getTopic();
+        String wanted = (own == null ? "<destination.topic>" : own) + " via "
+                + (dest == null ? "<destination.credential>" : dest.getCredential()) + " (its registered destination)";
+        record("Connection from the API", "GET /api/v1/connection", wanted,
+                connection.getTopic() == null
+                        ? "not registered: no destination on file (set destination.topic and destination.credential)"
+                        : connection.getTopic() + " via " + connection.getCredential() + " @ " + connection.getBootstrapServers(),
+                connection.getTopic() != null && connection.getCredential() != null
+                        && (own == null || own.equals(connection.getTopic()))
+                        && (dest == null || dest.getCredential().equals(connection.getCredential())));
         String hub = connection.getHub();
         record("This app's hub", "GET /api/v1/connection", "the hub that runs its realtime rules",
                 hub == null || hub.isBlank() ? "none" : hub, hub != null && !hub.isBlank());
         String bootstrap = connection.getBootstrapServers(), scope = connection.getTokenScope();
-        record("Own Event Hubs credential", connection.getCredential(), "token issued", attempt(() ->
+        record("Own Event Hubs credential", connection.getCredential() == null ? "(none)" : connection.getCredential(),
+                "token issued (this app holds ACCESS)", attempt(() ->
                 "token, expires " + EventHubs.mint(workspace, connection.getCredential(), scope).expiresAt()),
                 s -> s.startsWith("token"));
+        EventHubs.useCredential(workspace, connection.getCredential(), scope);  // every Kafka client below
         String forbiddenCredential = setting("e2e.forbidden_credential");
         if (forbiddenCredential != null) {
             record("Another credential", forbiddenCredential, "denied (no ACCESS)", attempt(() -> {
                 EventHubs.mint(workspace, forbiddenCredential, scope);
                 return "token issued";
             }), s -> s.contains("ACCESS") || s.contains("PERMISSION_DENIED") || s.contains("does not have"));
+        } else {
+            skip("Another credential", "a credential this app has no ACCESS on", "denied (no ACCESS)",
+                    "set e2e.forbidden_credential");
         }
-        EventHubs.useCredential(workspace, connection.getCredential(), scope);
         String forbiddenTopic = setting("e2e.forbidden_topic");
         if (forbiddenTopic != null) {
             record("Read a hub that isn't this app's", forbiddenTopic, "not authorized", readOnce(forbiddenTopic, bootstrap),
                     s -> s.contains("not authorized"));
+        } else {
+            skip("Read a hub that isn't this app's", "a topic that isn't this app's", "not authorized",
+                    "set e2e.forbidden_topic");
         }
         record("Write to its own hub (forge a notification)", connection.getTopic(), "not authorized (Receiver only)",
                 writeOnce(connection.getTopic(), bootstrap), s -> s.contains("not authorized"));
@@ -187,17 +236,37 @@ public final class E2E {
                                 java.net.http.HttpResponse.BodyHandlers.ofString());
                         return r.statusCode() / 100 == 2 ? "answered " + r.statusCode() : "refused " + r.statusCode();
                     }), s -> !s.startsWith("answered"));
+        } else {
+            skip("Skip the API (the registry's Data API)", "the registry's Data API URL", "not available",
+                    "set e2e.data_api_url");
         }
 
-        // Refused in the declare call itself: Databricks' own errors, or a shape the hub won't run.
-        refused("Column not granted", "SELECT patient_id FROM silver_observations WHERE msg_sending_facility = 'NORTH'",
-                "UNRESOLVED_COLUMN");
-        String source = ungrantedSource(connection.getSources());
-        if (source != null) {
-            refused("Source not granted", "SELECT patient_id FROM " + source, "TABLE_OR_VIEW_NOT_FOUND");
+        // Refused in the call itself: the destination, Databricks' own errors (as this app), or a shape the hub won't run.
+        Rules rules = potassium();
+        String good = rules.good(), changed = rules.changed();
+        String taken = setting("e2e.taken_topic");
+        if (taken != null) {
+            record("Another app's topic", "destination " + taken, "refused (DESTINATION_TAKEN)",
+                    putRefused(new One().sql(good).destination(
+                            new Destination().topic(taken).credential(connection.getCredential()))),
+                    s -> s.startsWith("DESTINATION_TAKEN"));
         } else {
-            skip("Source not granted", "a source this app isn't granted", "TABLE_OR_VIEW_NOT_FOUND",
-                    "this app is granted every source");
+            skip("Another app's topic", "another app's topic as this app's destination", "refused (DESTINATION_TAKEN)",
+                    "set e2e.taken_topic");
+        }
+        var denied = ungrantedSource(connection.getAccess());
+        String forbiddenTable = setting("e2e.forbidden_table");
+        if (denied != null) {
+            var codes = new ArrayList<>(List.of(denied.getValue()));
+            codes.addAll(DATABRICKS_DENIES);
+            refused("A table you can't SELECT", "SELECT patient_id FROM " + denied.getKey(), codes);
+        } else if (forbiddenTable != null) {
+            var codes = new ArrayList<>(DATABRICKS_DENIES);
+            codes.add("SQL_NOT_ALLOWED");
+            refused("A table you can't SELECT", "SELECT patient_id FROM " + forbiddenTable, codes);
+        } else {
+            skip("A table you can't SELECT", "a table this app can't read", String.join(" or ", DATABRICKS_DENIES),
+                    "every source compiles as this app; set e2e.forbidden_table");
         }
         refused("Misspelled column", "SELECT patient_id FROM silver_observations WHERE value_numm > 6", "UNRESOLVED_COLUMN");
         refused("Syntax error", "SELECT patient_id FROM silver_observations WHER value_num > 6", "PARSE_SYNTAX_ERROR");
@@ -208,13 +277,9 @@ public final class E2E {
         refused("Function that reaches outside the record",
                 "SELECT patient_id FROM silver_observations WHERE http_request('GET', 'https://example.com') IS NOT NULL",
                 "SQL_NOT_ALLOWED");
-        String base = setting("e2e.base_schema");
-        if (base != null) {
-            refused("Table outside this app's views", "SELECT patient_id FROM " + base + ".silver_observations",
-                    "SQL_NOT_ALLOWED");
-        }
-        Rules rules = potassium(connection.getFields());
-        String good = rules.good(), changed = rules.changed();
+        var elsewhere = new ArrayList<>(List.of("SQL_NOT_ALLOWED"));
+        elsewhere.addAll(DATABRICKS_DENIES);
+        refused("Another catalog's table", "SELECT patient_id FROM " + OTHER_CATALOG, elsewhere);
         var mixed = new LinkedHashMap<String, String>();
         mixed.put("e2e-ok", good);
         mixed.put("e2e-bad", "SELECT patient_id FROM silver_observations WHERE value_numm > 6");
@@ -271,17 +336,29 @@ public final class E2E {
                 s -> !s.equals("never") && OffsetDateTime.parse(s).toInstant().isAfter(Instant.now().minusSeconds(120)));
     }
 
-    private void refused(String name, String sql, String code) {
-        String actual;
+    /** PUT e2e-refused with `body`: the refusal's "<code>: <message>", or ACCEPTED. */
+    private String putRefused(One body) {
         try {
-            api.putSubscription("e2e-refused", new One().sql(sql));
-            actual = "ACCEPTED";
+            api.putSubscription("e2e-refused", body);
+            return "ACCEPTED";
         } catch (ApiException e) {
             List<Refusal> refusals = Api.refusals(e);
             Refusal first = refusals.isEmpty() ? Api.problem(e) : refusals.get(0);
-            actual = first.getCode() + ": " + App.firstLine(first.getMessage());
+            return first.getCode() + ": " + App.firstLine(first.getMessage());
         }
-        record(name, sql, code, actual, actual.startsWith(code));
+    }
+
+    /**
+     * A rule the API must refuse, with one of `codes` (the first is the one expected; the rest, Databricks' other words
+     * for the same refusal).
+     */
+    private void refused(String name, String sql, String... codes) {
+        refused(name, sql, List.of(codes));
+    }
+
+    private void refused(String name, String sql, List<String> codes) {
+        String actual = putRefused(new One().sql(sql));
+        record(name, sql, String.join(" or ", codes), actual, codes.stream().anyMatch(actual::startsWith));
     }
 
     private boolean registered(String name) throws ApiException {
@@ -367,7 +444,7 @@ public final class E2E {
         add(new Check(name, input, expected, actual, pass ? "PASS" : "FAIL"));
     }
 
-    /** A check that doesn't apply to this app (e.g. it's granted every source): shown, never a failure. */
+    /** A check this run can't make (its setting isn't given): shown, never a failure. */
     void skip(String name, String input, String expected, String reason) {
         add(new Check(name, input, expected, reason, "SKIP"));
     }

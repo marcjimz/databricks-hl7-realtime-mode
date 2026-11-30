@@ -1,0 +1,32 @@
+# Near-real-time path — every hot-path topic -> Delta streaming tables + latency telemetry.
+# Micro-batch (NOT Real-Time Mode): RTM can't write Delta, so the mirror is its own pipeline.
+# Owner's demo: declared under the dev target only (a customer target never deploys it).
+targets:
+  dev:
+    resources:
+      pipelines:
+        lakehouse:
+          name: hl7rt-${bundle.target}-lakehouse
+          catalog: ${var.catalog}
+          schema: ${resources.schemas.hl7.name}
+          serverless: true
+          continuous: true
+          root_path: ../../src
+          libraries:
+            - glob:
+                include: ../../src/pipelines/lakehouse/**
+          configuration:
+            hl7.eh.namespace: ${var.eh_namespace}
+            hl7.eh.service_credential: ${var.eh_service_credential}
+            hl7.kafka.starting_offsets: ${var.kafka_starting_offsets}
+            hl7.kafka.max_offsets_per_trigger: ${var.kafka_max_offsets_per_trigger}
+            hl7.topics.raw: ${var.hl7_raw_topic}
+            hl7.topics.bronze: ${var.hl7_bronze_topic}
+            hl7.topics.silver_messages: ${var.hl7_silver_messages_topic}
+            hl7.topics.silver_encounters: ${var.hl7_silver_encounters_topic}
+            hl7.topics.silver_observations: ${var.hl7_silver_observations_topic}
+            hl7.topics.silver_orders: ${var.hl7_silver_orders_topic}
+            hl7.topics.silver_diagnoses: ${var.hl7_silver_diagnoses_topic}
+            hl7.topics.silver_documents: ${var.hl7_silver_documents_topic}
+            hl7.topics.quarantine: ${var.hl7_quarantine_topic}
+            hl7.topics.prefix: ${var.catalog}.${var.schema}

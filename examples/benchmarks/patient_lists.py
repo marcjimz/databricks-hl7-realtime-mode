@@ -7,16 +7,16 @@
 Each virtual app watches a census of `--patients` IDs with the ED monitor's five patient rules
 (examples/subscribers/python/patient_rules.py), one per silver source, so `seed 1000` is 200 censuses. A census holds
 --in-population IDs from the generator's background population (default 50 of its 50,000 patients: each rule matches
-0.1% of patients, as in docs/SCALABILITY.md) and the rest are patients with no traffic. `churn` edits censuses as a
+0.1% of patients, as in the benchmark notes) and the rest are patients with no traffic. `churn` edits censuses as a
 dynamic workflow does: each edit swaps one in-population patient and re-registers that census's five rules.
 
-The rules belong to a virtual app of their own, `perf-bench` (a NOLOGIN registry role, onboarded with the template and
-hub of the --like app, so its matches land on that app's topic): in the monitor's own app, its status would wait on
-every benchmark rule. They're written as that role through subscription_api.subscribe, with the canonical query and
-WHERE from the API's own parser (rules.parse): the real owner trigger, RLS, and rule cap, but no warehouse compile (the
-rules are the monitor's, which Databricks compiles). Names are perf-<census>-<rule>. `clean` cancels them; `offboard`
-then removes the virtual app (make registry also does: it isn't in Terraform). Measure with the ED monitor running
-alongside (edit -> ACTIVE, delivery) and subscription_registry.hub_progress (each batch's time).
+The rules belong to a virtual app of their own, `perf-bench` (registered as the API's first contact would, through
+subscription_api.register, with the --like app's topic seeded by the owner so its matches land there): in the monitor's
+own app, its status would wait on every benchmark rule. They're written as that role through subscription_api.subscribe,
+with the canonical query and WHERE from the API's own parser (rules.parse): the real owner trigger, RLS, quota, and rule
+cap, but no warehouse compile (the rules are the monitor's, which Databricks compiles). Names are perf-<census>-<rule>.
+`clean` cancels them; `offboard` then removes the virtual app. Measure with the ED monitor running alongside (edit ->
+ACTIVE, delivery) and subscription_registry.hub_progress (each batch's time).
 """
 
 import argparse
@@ -27,15 +27,18 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "src"), str(ROOT / "examples/subscribers/python")]
+sys.path[:0] = [str(ROOT / "src"), str(ROOT / "examples/subscribers/python"), str(Path(__file__).resolve().parent)]
 
 import patient_rules  # noqa: E402
+from isolation import app_role  # noqa: E402
 
 from subscription_api.rules import SOURCES, parse  # noqa: E402
 
 PROJECT = "hl7-subscriptions"  # the registry's Lakebase project (databricks.yml registry_project)
 ENDPOINT, DATABASE = f"projects/{PROJECT}/branches/production/endpoints/primary", "databricks_postgres"
-APP, ROLE = "perf-bench", "app_perf_bench"
+APP = "perf-bench"  # the virtual principal; its registry role is app_<key> (isolation.app_role)
+ROLE = app_role(APP)
+QUOTA = 2_000  # its max_enabled_rules: the benchmark fills the hub's cap by itself
 POPULATION = 50_000  # the generator's background patients (MRN000001 ... MRN050000; hl7_generator --patients)
 NO_TRAFFIC = 1_000_000  # IDs from here up never appear in the feed
 
@@ -83,33 +86,26 @@ class Registry:
     def __init__(self, like: str):
         self.w, self.db = _connect()
         self.me = self.w.current_user.me().user_name
-        rows = self.db.run("SELECT app_role, destination_topic FROM subscription_registry.apps WHERE app_name = :n",
-                           n=like)  # fmt: skip
+        rows = self.db.run("SELECT destination_topic, hub FROM subscription_registry.apps "
+                           "WHERE lower(service_principal) = lower(:p) OR app_name = :p", p=like)  # fmt: skip
         if not rows:
-            sys.exit(f"error: app {like} isn't onboarded (make registry)")
-        like_role, topic = rows[0]
-        if not self.db.run("SELECT 1 FROM pg_roles WHERE rolname = :r", r=ROLE):
-            self.db.run(f'CREATE ROLE "{ROLE}" NOLOGIN IN ROLE subscriber')
-        self.db.run(
-            "INSERT INTO subscription_registry.apps (app_role, app_name, destination_topic, allowed_sources, "
-            "allowed_fields, hub) SELECT :r, :n, :t, allowed_sources, allowed_fields, hub FROM "
-            "subscription_registry.apps WHERE app_role = :like ON CONFLICT (app_role) DO NOTHING",
-            r=ROLE, n=APP, t=topic, like=like_role,
-        )  # fmt: skip
-        self.db.run(
-            "INSERT INTO subscription_registry.templates (app_role, name, sources, fields) SELECT :r, name, sources, "
-            "fields FROM subscription_registry.templates WHERE app_role = :like ON CONFLICT DO NOTHING",
-            r=ROLE, like=like_role,
-        )  # fmt: skip
+            sys.exit(f"error: app {like} isn't registered (it registers on its first call to the API)")
+        topic, hub = rows[0]
+        # The app's role and row, as the API's first contact makes them (SECURITY DEFINER: the owner may call it too);
+        # the owner shares the --like app's topic with it (set_destination refuses a topic another app holds).
+        self.db.run("SELECT subscription_api.register(:p, :q)", p=APP, q=QUOTA)
+        self.db.run("UPDATE subscription_registry.apps SET destination_topic = :t, hub = :h WHERE app_role = :r",
+                    t=topic, h=hub, r=ROLE)  # fmt: skip
         self.role, self.schema = ROLE, f"{infra_catalog()}.sub_{like.replace('-', '_')}"
         self.db.run(f'GRANT "{ROLE}" TO "{self.me}" WITH SET TRUE')
 
-    def put(self, rules: dict, template: str):
+    def put(self, rules: dict):
         self.db.run("BEGIN")
         self.db.run(f'SET LOCAL ROLE "{self.role}"')
-        for name, r in rules.items():
-            self.db.run("SELECT subscription_api.subscribe(:n, :s, :q, :w, CAST(:f AS text[]), :t)",
-                        n=name, s=r.source, q=r.query, w=r.where, f=list(r.fields), t=template)  # fmt: skip
+        for name, r in rules.items():  # named notation: subscribe's other parameters keep their defaults
+            self.db.run("SELECT subscription_api.subscribe(p_name => :n, p_source => :s, p_query => :q, "
+                        "p_where => :w, p_fields => CAST(:f AS text[]))",
+                        n=name, s=r.source, q=r.query, w=r.where, f=list(r.fields))  # fmt: skip
         self.db.run("COMMIT")
 
     def clean(self) -> int:
@@ -155,7 +151,8 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("action", choices=["seed", "churn", "status", "clean", "offboard"])
     p.add_argument("n", type=int, nargs="?", default=0, help="seed: rules (5 per census); churn: edits per minute")
-    p.add_argument("--like", default="sp-hl7-ed-monitor", help="the app whose template and hub the virtual app gets")
+    p.add_argument("--like", default="sp-hl7-ed-monitor",
+                   help="the app (its principal or name) whose topic and hub the virtual app gets")  # fmt: skip
     p.add_argument("--patients", type=int, default=2_000, help="IDs per census")
     p.add_argument("--in-population", type=int, default=50, help="IDs per census with traffic")
     p.add_argument("--minutes", type=float, default=10, help="churn: how long")
@@ -166,7 +163,7 @@ def main(argv=None):
         if a.action == "seed":
             started = time.monotonic()
             for i in range(censuses):
-                reg.put(rules_for(i, census(i, a.patients, a.in_population), reg.schema), patient_rules.TEMPLATE)
+                reg.put(rules_for(i, census(i, a.patients, a.in_population), reg.schema))
             print(f"seeded      {censuses * 5} rules ({censuses} censuses x {a.patients} patients) in "
                   f"{time.monotonic() - started:.0f} s")  # fmt: skip
         elif a.action == "churn":
@@ -178,7 +175,7 @@ def main(argv=None):
                 i = rng.choice(sorted(seeded))
                 lists[i] = swap(lists.get(i) or census(i, a.patients, a.in_population), rng, a.in_population)
                 t = time.monotonic()
-                reg.put(rules_for(i, lists[i], reg.schema), patient_rules.TEMPLATE)
+                reg.put(rules_for(i, lists[i], reg.schema))
                 edits += 1
                 time.sleep(max(0.0, 60 / a.n - (time.monotonic() - t)))
             print(f"churned     {edits} census edits ({edits * 5} rule revisions) over {a.minutes:g} min")

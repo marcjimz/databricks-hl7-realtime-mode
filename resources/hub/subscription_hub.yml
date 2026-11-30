@@ -1,0 +1,63 @@
+# The subscription hub: the source (a streaming table, or the silver topics) -> each app's own topic, by rules registered
+# at runtime in the Lakebase registry. Two pipelines, one definition: the realtime tier (1 s trigger) and the deferred
+# tier (subscriptions with tier deferred, e.g. billing; a longer trigger). Only the name, tier, and trigger differ
+# (tests/test_config_wiring.py).
+# Micro-batch (NOT Real-Time Mode): it needs foreachBatch to apply a changing rule set, which RTM doesn't support.
+# foreach_batch_sink is Public Preview, so these pipelines run on the PREVIEW channel. One pipeline, a flow per source:
+# at 50 apps and 2,000 rules it delivered p99 2.9 s (the 50-app benchmark). For the tightest tail under churn, copy it
+# once per source with hl7.subscriptions.sources (about 3.7x the cost).
+x-hub: &hub
+  catalog: ${var.catalog}
+  schema: ${var.hub_schema}  # an existing schema (the source's by default): a pipeline must name one; the hub creates nothing in it
+  serverless: true
+  continuous: true
+  channel: PREVIEW
+  root_path: ../../src
+  libraries:
+    - glob:
+        include: ../../src/pipelines/subscription_hub/**
+  environment:
+    dependencies:
+      - pg8000>=1.31           # pure Python; psycopg[binary] aborted the serverless Python process
+      - databricks-sdk>=0.159  # Lakebase endpoint + database credential APIs
+      - sqlglot>=30.27         # the hub re-checks each SQL rule (src/subscription_api/rules.py)
+      - confluent-kafka>=2.6   # a producer per app on the driver, so one app's broken topic can't stall another's
+x-hub-conf: &hub_conf
+  spark.sql.ansi.enabled: "true"  # as the SQL editor: a rule that errors on data fails, instead of matching nothing
+  hl7.subscriptions.hub: ${var.subscription_hub}
+  hl7.subscriptions.on_failure: ${var.hub_on_failure}
+  hl7.subscriptions.chunk: ${var.hub_rules_per_projection}
+  hl7.subscriptions.max_records_per_batch: ${var.hub_max_records_per_batch}
+  hl7.eh.namespace: ${var.eh_namespace}
+  hl7.eh.service_credential: ${var.hub_service_credential}
+  hl7.registry.endpoint: ${var.registry_endpoint}
+  hl7.registry.database: ${var.registry_database}
+  hl7.registry.connections: ${var.hub_registry_connections}
+  hl7.topics.silver_encounters: ${var.hl7_silver_encounters_topic}
+  hl7.topics.silver_observations: ${var.hl7_silver_observations_topic}
+  hl7.topics.silver_orders: ${var.hl7_silver_orders_topic}
+  hl7.topics.silver_diagnoses: ${var.hl7_silver_diagnoses_topic}
+  hl7.topics.silver_documents: ${var.hl7_silver_documents_topic}
+  # Streaming tables instead of the silver topics (`silver`: the topics), and each row's coordinates (SQL expressions)
+  hl7.subscriptions.tables: ${var.subscription_tables}
+  hl7.subscriptions.table_partition: ${var.subscription_table_partition}
+  hl7.subscriptions.table_offset: ${var.subscription_table_offset}
+  hl7.subscriptions.table_ts: ${var.subscription_table_ts}
+  hl7.subscriptions.table_max_files: ${var.subscription_table_max_files}
+
+resources:
+  pipelines:
+    subscription_hub:
+      <<: *hub
+      name: hl7rt-${bundle.target}-hub-${var.subscription_hub}
+      configuration:
+        <<: *hub_conf
+        hl7.subscriptions.tier: realtime
+        pipelines.trigger.interval: ${var.hub_trigger_interval_seconds} seconds  # SDP's default is 4 s
+    subscription_hub_deferred:
+      <<: *hub
+      name: hl7rt-${bundle.target}-hub-${var.subscription_hub}-deferred
+      configuration:
+        <<: *hub_conf
+        hl7.subscriptions.tier: deferred
+        pipelines.trigger.interval: ${var.hub_deferred_interval_seconds} seconds

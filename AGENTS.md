@@ -20,11 +20,16 @@ LAKEHOUSE PATH (SDP micro-batch, off the hot path)
 - Layers are **raw → bronze → silver**, each both an RTM Kafka topic and an SDP streaming table. Silver is one topic and
   table per entity. There's no gold layer on the hot path: nothing there needs a join, so silver writes the entity rows
   itself (one hop less). Business views can be built later off the hot path, from the Delta tables.
-- **Subscriptions** over silver: apps register Databricks SQL rules at runtime through the Subscription API (a Databricks
-  App; the rules live in a Lakebase registry), a micro-batch subscription hub delivers matches to each app's own topic,
-  and the same example client in Python and Java (`examples/subscribers/`) shows the client side. Two ways to run an
-  app's rules, same rules and API: the platform's shared hub `edp_shared` (default), or a team's own hub deployed from
-  the `hub/` bundle. See "Subscription rules" and docs/subscriptions.md.
+- **The subscription hub is the product** (README.md): apps register Databricks SQL rules at runtime through the
+  Subscription API (a Databricks App; the rules live in a Lakebase registry), the micro-batch hub delivers matches to
+  each app's own topic, and the same example client in Python and Java (`examples/subscribers/`) shows the client side.
+  Its source is a streaming table a workspace already has (`subscription_tables`) or the silver topics (`silver`).
+- **One bundle.** `databricks.yml` + `resources/` deploy the hub (both tiers), the API, the Lakebase registry
+  (a bundle resource), the registry init job, and the preflight job on every target; the HL7 demo below is declared
+  under `targets.dev` only (`resources/demo/`). An environment is a target block (copy `example`; private values go in
+  the gitignored `targets/*.yml`). A team that wants its own hub deploys the bundle to its own target. The Makefile is a
+  thin wrapper over `databricks bundle validate|deploy|run -t $(TARGET)` (`PROFILE=` for identity).
+  `tests/test_bundle.py` enforces all of this, and that only `docs/ examples/ infra/ resources/ src/ tests/` exist.
 - Phases 0–5 were built on an AWS workspace (cross-cloud to Event Hubs); the repo now targets one Azure region end
   to end. New work: one branch + one PR per unit, verified on dev before merging.
 
@@ -52,37 +57,40 @@ LAKEHOUSE PATH (SDP micro-batch, off the hot path)
 6. **Measure before claiming.** Performance "improvements" must be benchmarked against the original.
    Phase 1's first "improved" silver was 2.4× *slower* until measured and fixed.
 7. **Honesty in reporting.** Report p99 *and* max, say what wasn't verified, and correct earlier
-   conclusions in `docs/latency.md` when evidence changes them.
+   conclusions in the latency notes (`docs/private/latency.md`, local) when evidence changes them.
 
 ## Repo layout
 
 ```
-databricks.yml        variables + targets; include: resources/**
-resources/<type>/     bundle resources grouped by type: jobs/, pipelines/, schemas/, dashboards/
-hub/                  the subscription hub's ONE pipeline definition (resources/subscription_hub.yml, which the main
-                      bundle includes as edp_shared) and the bundle a team deploys to run its own hub
+databricks.yml        the one bundle: variables with defaults; targets dev (the owner's sandbox) and example (copy it)
+targets/              (gitignored) private target blocks with a workspace's real values; included by databricks.yml
+resources/            everything deployed, the hub first:
+  hub/                  subscription_hub.yml (both tiers, one anchor pair; their target schema is the source's: nothing is created)
+  apps/                 subscription_api.yml (the Subscription API App)
+  registry/             lakebase.yml (the registry project + database), init_job.yml, preflight_job.yml
+  demo/                 the HL7 demo, declared under targets.dev only: RTM pipelines, generators, lakehouse mirror,
+                        epic_json, the demo schema, the two dashboards, the registry's UC catalog
 src/hl7rt/            shared library: pure DataFrame transforms, Event Hubs helpers, generators (unit-tested)
 src/pipelines/<name>/ thin SDP sources that call into hl7rt (pipeline root_path = src/)
-src/dashboards/       the AI/BI dashboard definitions (.lvdash.json); powerbi/: the live Power BI dashboard's views and
-                      its model + report as data (definition.py)
-infra/azure/          Terraform for everything Azure: workspace (+ metastore assignment), ADLS, access connector,
-                      Event Hubs + hubs, RBAC. tfvars/state gitignored (local state).
-infra/uc.sh           idempotent Unity Catalog bootstrap (`make uc`): credentials, external location, catalog
-infra/registry.py     idempotent registry bootstrap (`make registry`): Lakebase project, schema, app roles, UC views, API grants
-infra/fabric/         Terraform for the Power BI dashboard's Fabric capacity (its own tenant + subscription; tfvars gitignored)
-infra/powerbi.py      idempotent Power BI deploy (`make powerbi`): views, read-only SP grants, Fabric workspace, model, report
+src/dashboards/       the AI/BI dashboard definitions (.lvdash.json)
 src/registry/         the subscription registry: schema, owner trigger, RLS, API functions, grants (registry.sql)
 src/subscription_api/ the Subscription API (Databricks App, FastAPI): the integration contract (OpenAPI), caller, shape
                       check, Databricks compiles, store, wait
+infra/registry.py     the registry init (the registry_init job; `--target <t>` locally); infra/preflight.py the
+                      preflight notebook (the preflight job)
+infra/azure/          the owner's dev sandbox: Terraform for the workspace (+ metastore assignment), ADLS, access
+                      connector, Event Hubs + hubs, RBAC. tfvars/state gitignored (local state). infra/uc.sh: its UC
+                      bootstrap (`make uc`): credentials, external location, catalog
 examples/             clients and benchmarks, not part of the platform:
                       subscribers/python/ and subscribers/java/ (the same example subscriber twice: `uv run python ...`
                       from the repo root, or Maven + `java -jar`; both API clients are generated from docs/api/openapi.json;
-                      unit-tested by `make test`, not in the wheel or bundle sync); subscribers/apps/ (their settings,
-                      written by `make registry`, gitignored); benchmarks/ (the patient-list scale benchmark)
+                      unit-tested by `make test`, not in the bundle sync); subscribers/apps/ (their settings, written by
+                      `make demo`, gitignored); benchmarks/ (the isolation harness)
 tests/                pytest with local Spark (.venv via uv); test_registry.py uses a throwaway local PostgreSQL
-docs/                 integration.md + api/openapi.json (the contract), latency, subscriptions, SCALABILITY test plan,
-                      Epic JSON, examples/criteria.md (existing criteria as rules), story.html (interactive deck),
-                      diagrams/ (.drawio + PNG)
+docs/                 integration.md + api/openapi.json (the contract), isolation.md (guarantees, harness numbers,
+                      troubleshooting), demo.md (the owner's HL7 demo), examples/criteria.md (existing criteria as
+                      rules), diagrams/ (.drawio + PNG). private/ (gitignored): the working notes (latency history,
+                      scalability plan and benchmarks, the long subscriptions write-up, Epic JSON, the deck)
 ```
 
 - Put logic in `src/hl7rt` as functions of DataFrames, so it's testable without a cluster. Keep
@@ -112,7 +120,7 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
     updated. `uc.sh` records the connector's principal ID (Terraform output `access_connector_principal_id`) in each
     credential's comment and updates on a mismatch.
 
-## Real-Time Mode rules (GA on SDP; see docs/latency.md)
+## Real-Time Mode rules (GA on SDP; measurements in the local notes, docs/private/latency.md)
 
 - **Use the shared wiring:** every RTM hop uses `hl7rt.rtm` (`read_topic`, `sink_options`, `flow_conf`). Don't hand-roll
   Kafka options per pipeline. `tests/test_rtm_resources.py` enforces continuous, serverless, no cluster spec, the GA
@@ -131,10 +139,10 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
     (`rtm_max_partitions`).
   - Several RTM flows per pipeline without slot contention, and adaptive source partitioning, exist only on the
     `PREVIEW` channel (Beta). Don't use them until they're GA.
-- **Classic compute (phases 0–5; latency history linked from docs/latency.md)** needed fixed workers, Photon off, and
+- **Classic compute (phases 0–5; latency history in the local notes)** needed fixed workers, Photon off, and
   slots ≥ tasks across all stages plus ~20% headroom. With exactly as many slots as tasks, the epoch handoff failed with
   `CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT`. It doesn't apply on serverless.
-- **Never use bundle `mode: development`** for RTM targets: it turns `continuous` off.
+- **Never use bundle `mode: development`** for any target: it turns `continuous` off (the hub and the RTM pipelines).
 - **A first non-RTM run leaves a v1 checkpoint** → `CHECKPOINT_FORMAT_V1_NOT_SUPPORTED`. Fix with a
   full refresh.
 - **`asyncProgressTrackingEnabled` is rejected on SDP classic** (standard access mode). It isn't needed:
@@ -172,27 +180,58 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
     had no Lakebase Autoscaling ("Lakebase Autoscaling is not enabled in this region") while older ones did, so the
     repo moved to eastus2. Check the features you need on a fresh workspace before committing to a region.
 
-## Subscription rules (see docs/subscriptions.md)
+## Subscription rules (see docs/integration.md and README.md)
 
 - **Identifiers are case-insensitive, as in Databricks.** `rules.parse` normalizes them to lowercase, or the hub's
   case-sensitive grant check would fail a rule Databricks accepted.
-- **Rules are Databricks SQL, and Databricks compiles them.** The Subscription API (`src/subscription_api`, a Databricks
-  App) runs `DESCRIBE QUERY` against the caller's own views and passes Databricks' errors through unchanged. The only
-  rule logic of our own is the shape check (`rules.py`): one SELECT of columns, from one silver source, with a WHERE. No
-  joins, subqueries, CTEs, set operations, aggregates, parameters, or functions that reach outside the record.
+- **Rules are Databricks SQL, and Databricks compiles them as the caller.** The Subscription API (`src/subscription_api`,
+  a Databricks App with `user_api_scopes: [sql]`) runs `DESCRIBE QUERY` on its warehouse with the token the Apps proxy
+  forwards for the caller (`X-Forwarded-Access-Token`; verified on dev for users and service principals, 2026-11-29),
+  against the real source table, and passes Databricks' verdict through unchanged: `INSUFFICIENT_PERMISSIONS` is how a
+  caller learns it may not read a table. No token forwarded is `401 CALLER_TOKEN_REQUIRED`; a caller without the
+  `databricks-sql-access` entitlement or `CAN USE` on the warehouse is `422 CALLER_CANNOT_COMPILE` (the warehouse API
+  refuses before any UC check). The compile cache is keyed by (principal, shape), and compiles run before the registry
+  transaction opens. The only rule logic of our own is the shape check (`rules.py`): one SELECT of columns, from one
+  source, with a WHERE. No joins, subqueries, CTEs, set operations, aggregates, parameters, or functions that reach
+  outside the record.
   - **Why the shape check:** the hub evaluates the WHERE with its own permissions. In an early prototype, a `(SELECT ...)` inside
     app SQL ran with the hub's permissions.
   - **Keep it small.** Don't add custom validation that Databricks already does. Joins and cross-event logic become new
     platform-built sources, not app rules.
-- **The hub evaluates exactly what the SQL editor would.** It runs the stored WHERE with `F.expr` over the record.
-  `tests/test_subscriptions.py` compares the hub with `spark.sql` for each operator, NULLs included. The hub re-checks
-  each rule (shape plus granted columns) before running it, and a rule that fails on data is FAILED alone.
-- **Grants live in Unity Catalog.** Each app's views `<catalog>.sub_<app>.<source>` expose only its granted fields
-  (`make registry`, from `subscriber_apps`). The API's SP may read them; apps don't need to. Filtering on a column is
-  reading it, and an ungranted column is Databricks' own `UNRESOLVED_COLUMN`.
+- **The hub evaluates exactly what the SQL editor would.** It runs the stored WHERE with `F.expr` over the record,
+  with **ANSI on** (`spark.sql.ansi.enabled` in both hub pipelines' configuration): a serverless pipeline doesn't have
+  it by default, and without it `CAST('MRN1' AS INT)` is NULL, so a rule that should fail on data matched nothing
+  (seen in the isolation harness on dev, 2026-11-29). `tests/test_subscriptions.py` compares the hub with `spark.sql`
+  for each operator, NULLs included. The hub re-checks each rule (shape plus granted columns) before running it, and a
+  rule that fails on data is FAILED alone.
+- **Grants live in Unity Catalog, and they are the caller's own.** A group (`subscriber_group`, default
+  `hl7-subscribers`) holds SELECT on the sources (plus USE CATALOG/SCHEMA), CAN USE on the App and its warehouse, and the
+  `databricks-sql-access` entitlement; entitling an app = its identity joins the group and gets ACCESS on its own
+  service credential. The platform keeps nothing per app: no views, templates, or allowed columns (dropped 2026-11-29).
+  The hub's granted set for a rule is the source's columns; payload minimization is the rule's SELECT list. Column masks
+  and row filters are **not** applied on delivery (the hub reads the source as the platform): say so in the docs.
+  `app_viewers` (default `users`) grants CAN USE on the App to every workspace user so the Swagger page (`/` redirects
+  to `/docs`; `DESCRIPTION` is the self-service guide) is open to all: safe, because the compile is the caller's.
 - **The API is the only way in.**
-  - **Identity:** the caller is the `X-Forwarded-Email` the Apps proxy sets (the SP's application ID). The proxy
-    overwrites a forged copy (verified live).
+  - **Identity:** the caller is the `X-Forwarded-Email` the Apps proxy sets: the SP's application ID, or a person's
+    email (matched case-insensitively, stored lowercase). The proxy overwrites a forged copy (verified live).
+  - **Register on first contact, no onboarding:** `_caller` resolves the principal or calls
+    `subscription_api.register(principal, quota)`, a SECURITY DEFINER function owned by the deployer (EXECUTE for
+    `subscription_service` only): role `app_<16 hex of sha256(lower(principal))>` NOLOGIN in `subscriber`, granted to
+    `subscription_service` WITH SET TRUE, INHERIT FALSE, the `apps` row upserted (hub untouched) under a per-principal
+    advisory lock. Verified on Lakebase: `SET LOCAL ROLE` to the new role works in the same transaction. The API's role
+    never gets CREATEROLE. `infra/registry.py` must never delete apps it didn't configure.
+  - **The destination is the app's, declared once:** `destination {topic, credential}` with the first declare
+    (`DESTINATION_REQUIRED`), refused if another app registered the topic (`DESTINATION_TAKEN`, checked in a trigger so
+    direct writes are validated too; the platform may seed shared topics, the harness does) or while the app has rules
+    (`DESTINATION_IMMUTABLE`: declare `[]` first). The hub takes a rule's topic at placement, so a destination change is
+    a new revision, never a generation bump (the owner trigger would refuse it).
+  - **Quota:** `apps.max_enabled_rules` (`app_rule_quota`, 200) under the hub's cap: `APP_RULE_LIMIT_REACHED`.
+  - **Revocation:** status calls re-check the caller's access at most every `HL7_RECHECK_SECONDS` (600): one
+    `DESCRIBE QUERY` per source, as the caller, over the columns its rules use. A Databricks verdict disables that
+    source's rules (`subscriptions.disabled_reason = 'ACCESS_REVOKED: <class>'`; status `FAILED`; the hub stops at its
+    next refresh); undecided errors (entitlement, transport) revoke nothing. The check runs only while the app calls the
+    API: say so.
   - **Registry access:** app roles are NOLOGIN and granted only to `subscription_service` (the API's SP). The API writes
     with `SET LOCAL ROLE <app>`, so the owner trigger and RLS see the app.
   - **No other path:** the Lakebase Data API is off, and old SP login roles are dropped. E2E check 8 and
@@ -204,28 +243,30 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
     this workspace").
   - **Updating the count:** instance counts change through the new update API (`databricks apps create-update`), not
     `PATCH`.
-- **Each app reads only its own hub:** its own access connector with Data Receiver on that hub, behind its own UC
-  service credential, ACCESS granted to its SP only (`subscriber_apps` in Terraform, then `make uc`).
-- **Two ways to run an app's rules; the platform assigns which** (`subscriber_apps.<app>.subscription_hub`, default
-  `edp_shared` → `subscription_registry.apps.hub`; an app never chooses). Same rules, API, and app code either way.
-  - **`edp_shared`:** the main bundle deploys `hub/resources/subscription_hub.yml` with `subscription_hub=edp_shared`,
-    plus `subscription_hub_deferred`, which runs **every** app's deferred rules (`runs_deferred`; a team hub stays one
-    pipeline). It runs as the deployer (the registry owner, which bypasses RLS), so its queries filter by hub.
-  - **A team's own hub** (`subscriber_hubs` in Terraform): the team deploys the `hub/` bundle (`make hub dev HUB=<name>`)
-    as its SP (`run_as`). Its identity is scoped everywhere: connector `<prefix>-hub-<name>` with Receiver on the
-    silver hubs and Sender only on its apps' hubs, UC credential `hub_<name>_eventhubs` (ACCESS for its SP), Lakebase
-    role `hub_<name>` (a member of group `hub`; RLS reads only its apps' rules and writes only rows with its hub), and
-    schema `<catalog>.hub_<name>` (a pipeline needs a target). Its SP reads every silver column: running a hub means
-    being trusted with silver.
+- **Each app reads only its own hub, with its own identity.** The hub writes every app's topic with one platform Sender
+  credential (`eh_service_credential`; scope its Sender role to the subscriber topics), so the platform needs one access
+  connector. How an app reads is Azure's business: *Event Hubs Data Receiver* on its own hub for the identity it runs as
+  (a managed identity or an Entra app). An app whose only identity is a Databricks service principal reads through its
+  own access connector (Data Receiver on its hub) behind a UC service credential with ACCESS for that principal only:
+  the examples do this, and on dev `subscriber_apps` in Terraform creates the topic, connector, and credential and
+  `make demo` writes the app's `.properties`. The API never touches credentials: `destination.credential` is stored and
+  echoed back for such clients (the owner is considering making it optional, 2026-11-30).
+- **One hub per deployment, two tiers** (`resources/hub/subscription_hub.yml`: `subscription_hub`, realtime, and
+  `subscription_hub_deferred`, which runs every app's deferred rules). Its name in the registry is `subscription_hub`
+  (`edp_shared`; `registry.sql` seeds it, apps register on it); it runs as the deployer (the registry owner, which
+  bypasses RLS), so its queries filter by hub.
+  - **A team's own hub = the bundle deployed to the team's target:** its own registry project, API, and hubs. To run as a
+    service principal, deploy AS it (`PROFILE=`, so it owns the Lakebase project) and pin `run_as` in the target. Bundle
+    code deploys under the deployer's home, never `/Workspace/Shared` (every user may write there). The registry's
+    team-hub roles and RLS (`hub_<name>`, group `hub`, `apps.hub` routing) remain in `registry.sql`, tested, but no
+    deployment uses them since 2026-11-29 (the `hub/` bundle, `subscriber_hubs`, and `make hub` were removed).
   - **Why not a pipeline per app:** an always-on serverless pipeline costs ~$3.80/h whatever it reads (billed in the two-app benchmark:
     8.2–8.8 DBU/h per 5-flow pipeline, flat in apps and rules), so a dedicated hub is for a business unit.
   - **Hub state is keyed by hub:** `status` (PK subscription, hub; a status counts only from the hub that runs the rule),
     `hub_heartbeat` (hub, tier, source), `hub_progress`, and the engine's tables. Every insert names its columns.
-  - **The bundle code for a team hub doesn't live in `/Workspace/Shared`** (every user may write there, and it runs with
-    an SP that reads all of silver): it deploys under the deployer's home, CAN_VIEW for the SP. Deploy each hub from
-    one identity.
 - **No silent states in the app.** It exits non-zero on a refused or failed rule, an unconfirmed activation, a stopped
-  hub (heartbeat), a non-SP identity, or an app that isn't onboarded. It prints only the revisions it just registered.
+  hub (heartbeat), a non-SP identity (unless `identity=user`: a person, explicitly), or a first declare without a
+  destination. It prints only the revisions it just registered.
   - **It never skips a match.** Its consumer group resumes from its last commit, so after time away it works through the
     backlog and reports it as a count ("catching up" / "caught up") before printing live matches. Re-registering an
     identical rule keeps the revision and prints `(unchanged)`.
@@ -241,10 +282,12 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
   no `additionalProperties`, so generated clients stay plain classes and ignore unknown fields. The proxy-set identity
   header isn't a client parameter. docs/integration.md is the language-neutral guide: handshake, Event Hubs
   token, Kafka settings, notification envelope, and errors. Keep it in step with the API.
-- **An app configures only its service principal and `api.app`** (the API's App name; it looks up the URL with
-  `apps.get`, which CAN_USE allows, so a rebuilt workspace needs no change). `GET /api/v1/connection` returns the
-  rest: its topic, the Kafka bootstrap servers (from the App's `HL7_EVENTHUBS_NAMESPACE`), its UC credential (`apps.eventhubs_credential`,
-  written by `make registry`), and the token scope. Don't add client settings the API can answer.
+- **An app configures its identity, `api.app`, and its destination** (`destination.topic`, `destination.credential`;
+  `api.app` is the API's App name: it looks up the URL with `apps.get`, which CAN_USE allows, so a rebuilt workspace
+  needs no change). `GET /api/v1/connection` answers the rest, before the first declare too (`registered: false`): the
+  Kafka bootstrap servers (from the App's `HL7_EVENTHUBS_NAMESPACE`), the token scope, the hub, the sources and the
+  columns the caller can read, its `access` per source (a live `DESCRIBE QUERY` as the caller, cached), and its
+  registered destination. Don't add client settings the API can answer.
 - **The Java client is deliberately small and contract-driven**, with packages by role so a reader starts at the top:
   - `App` (entry point) and `MySubscriptions` (name → SQL, the file developers edit) at the root;
   - `api/`: `SubscriptionsApi` and `api.model` are **generated** at build time from docs/api/openapi.json
@@ -275,7 +318,7 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
 - **The hub runs at most 2,000 enabled rules per hub and tier** (`hubs.max_enabled_rules`; the trigger serializes the
   count with an advisory lock per (hub, tier), a tier change counts as a new rule for its target, and an upsert of an
   already-enabled name isn't a new rule). The 50-app benchmark measured one pipeline at 50 apps and 2,000 rules: delivery p99 2.9 s
-  steady, 6.5 s under churn (docs/SCALABILITY.md). Keep it fast with these rules:
+  steady, 6.5 s under churn (the benchmark notes, local). Keep it fast with these rules:
   - **Place rules when they change, never per batch, and only what changed.** The registry client reads only the
     subscriptions whose generation moved, and each new revision is placed alone (`PLACED` from then on; `ACTIVE` once a
     batch decided with it). `hub_progress` records each batch's phases (collect, match, bind, deliver, status): read
@@ -288,7 +331,7 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
     `=`/`IN` (IDs, then `*_cd`, then points of care, then the rest: never the first clause by default, which is usually
     a low-selectivity `msg_type`). A record is delivered for the first group that holds (one notification per record and
     rule). In Spark, a cross join of records and rules was 10× slower than an index, and a broadcast index
-    table gave delivery p99 18 s under churn against 11 s for a hash map (docs/SCALABILITY.md).
+    table gave delivery p99 18 s under churn against 11 s for a hash map (benchmark notes).
   - **Payloads are Spark's bytes:** Spark renders each field any rule selects once per record, as its `to_json` member
     (`hl7rt.render`), and the driver joins a rule's members. Never format numbers or timestamps in Python.
   - **Anything not simple runs as a Spark expression in the same read** (an array of the matched rules per chunk of
@@ -306,19 +349,33 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
     notification IDs (`bindings`, keyed by hub, lane, app, source, query ID, and batch ID). A retry (a failed attempt,
     or a restart before the commit) decides from its binding, with the revisions as they ran (`revisions`: the registry
     rewrites a revision's SQL in place), not the latest rules (two-app benchmark: 20 of 20 retries matched, though rules had changed).
-  - **Deliver per app** (`hl7rt.delivery`): a producer per app, warmed when the app first has a placed rule (a cold
-    producer's first ack took > 2 s and parked every new app once in the 50-app benchmark). When an app's topic doesn't acknowledge
-    within 3 × its recent p99 (2–10 s), its notifications are parked in `pending` and drained in order, under an
-    advisory lock per app, once it answers; never another app's. A delivery callback never touches the database (the two-app benchmark:
-    it killed the drainer); late acks are unparked afterwards. Block mode (`on_failure: block`, one app per hub) waits
-    in the batch and never raises: SDP fails the update after more than 2 flow failures.
+  - **Deliver per app** (`hl7rt.delivery`): a producer per app, warmed when the app first has a placed rule, and
+    **dropped (flushed) when the app's destination changes or its last placed rule goes** (`Engine._retire`): a producer
+    that had written to a since-deleted topic kept it in its librdkafka cache and churned its connection about once a
+    batch for hours (Event Hubs' ConnectionsOpened went from ~60 to ~3,000 per 5 min; dev, 2026-11-29), stalling acks
+    past `PARK_S` and putting retried requests on the topics twice. Producers are **idempotent**
+    (`enable.idempotence`, which Event Hubs supports), so a request retried after a hung or dropped connection is
+    appended once, in order. A batch waits for an app **only while it makes progress**: `PARK_S` (2 s) without an ack from it parks what's left, so a
+    stuck destination adds at most 2 s to anyone's batch; `PARK_MAX_S` (10 s) is the most a busy one can hold it. Parked
+    rows are drained in order, under an advisory lock per app, once the destination answers; a late ack removes the
+    parked copy, and one that lands while the batch is still parking is delivered, not parked. Late acks and the
+    drainer are serialized on the app lock (`acks.then` before parking, `_flush_late` and the close decision under
+    the lock), and the drainer settles (`SETTLE_S` 15 s > message.timeout) before a replay, so an in-flight message is
+    never replayed: `tests/test_delivery.py` proves it at the deployed constants (a never-acking app, a busy app, a
+    trickling app, the DRAINING-path race). History (dev, 2026-11-29): a wait of 3 × the app's ack p99 (2–10 s) let one
+    stuck destination hold every batch 10 s; a flat 2 s then parked twenty healthy apps on the catch-up batch after a
+    stall. A delivery callback never touches the database (the two-app benchmark: it killed the drainer). Block mode
+    (`on_failure: block`, one app per hub) waits in the batch and never raises: SDP fails the update after more than 2
+    flow failures.
+  - **A rule that fails on data must be found fast.** When a batch's read raises, the rules placed since the last good
+    read are tried first, one job each (a batch fails when a rule arrives far more often than when data changes), then
+    one job confirms the rest; only then bisection (`subscriptions.failing`). One job per expression rule held a batch
+    39 s with 160 rules, bisection alone 13.5 s, and the backlog of either parked healthy apps (dev, 2026-11-29).
   - **Serverless doesn't allow `persist`/`cache` or Spark codegen settings.** Restructure the plan instead.
   - **A running continuous pipeline doesn't pick up changed source files on deploy** unless its definition changed.
     Restart it (stop + start-update; it resumes from its checkpoint).
-- **Data templates and tiers are subscription properties.** A template (`subscriber_templates` in Terraform →
-  `subscription_registry.templates`, per app) is a named per-workflow grant: a subscription naming one is held to its
-  columns by the API (`TEMPLATE_DENIED`), the registry trigger, and the hub (it runs the rule with the template's columns
-  as its grant). A tier (`realtime` | `deferred`) picks the pipeline: the app's hub, or `subscription_hub_deferred` on
+- **Tiers are subscription properties** (templates were dropped on 2026-11-29: `Item.template` stays in the contract,
+  deprecated and ignored). A tier (`realtime` | `deferred`) picks the pipeline: the app's hub, or `subscription_hub_deferred` on
   `edp_shared` (`registry.runs_on(hub, tier)`; same code, `hl7.subscriptions.tier`, a longer
   `pipelines.trigger.interval`). The deferred pipeline must equal the shared definition except name, tier, and trigger
   (`tests/test_config_wiring.py`).
@@ -332,17 +389,39 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
   slow batches were all 10–70 s silver reads.
 - **The Apps proxy may cut long requests.** Clients poll `?wait` in short calls (≤25 s); the API caps each call at
   60 s.
-- **Monitoring reads the registry through Unity Catalog.** `make registry` registers the database as `<catalog>_registry`
-  (`w.postgres.create_catalog`). The subscriptions dashboard reads the `subscription_monitor` views (platform only;
+- **Monitoring reads the registry through Unity Catalog.** On dev the bundle registers the database as
+  `<catalog>_registry` (`resources/demo/registry_catalog.yml`, a `postgres_catalogs` resource). The subscriptions dashboard reads the `subscription_monitor` views (platform only;
   nothing granted to `subscriber`). Views there are dropped and recreated: `CREATE OR REPLACE VIEW` can't change a
   column's type. `tests/test_dashboard.py` keeps both dashboards portable.
 - **The Databricks SDK lets `DATABRICKS_*` environment variables override a profile.** The app pins
-  `auth_type=oauth-m2m` from its profile and refuses to run as anything but a service principal.
+  `auth_type=oauth-m2m` from a service principal's profile and refuses to run as anything else, unless `identity=user`
+  (a person's own profile, unpinned, or a notebook's identity; both languages).
+- **A streaming table read inside a pipeline is a view: it has no Delta `_metadata`.** The preflight's notebook
+  resolved `_metadata.row_id` on our Epic table; the hub pipeline failed on it (`UNRESOLVED_COLUMN`, dev 2026-11-28).
+  A table source's offset is a hash of a column unique per row (`subscription_table_offset`, default
+  `xxhash64(msg_id)`), which also gives a row the source replays the same notification ID.
+- **A Databricks App refuses an env var with an empty `value`** ("Must specify environment variable source using either
+  `value` or `valueFrom`", seen when the root bundle redeployed the App with `HL7_SOURCE_TABLES=""`). A setting whose
+  natural default is empty gets a word instead: `subscription_tables` defaults to `silver`, which `rules.source_tables`
+  reads as "no tables" (both the hub and the API go through it).
+- **A notebook's token can't call a Databricks App.** Exchange it at `/oidc/v1/token` (token exchange, `audience` = the
+  App's `oauth2_app_client_id`); the Python example does when `DATABRICKS_RUNTIME_VERSION` is set and there's no
+  profile (`api.Exchanged`). The exchanged token works for that App only: UC calls keep the notebook's own.
+- **Serverless notebooks can start on environment version 1** (Python 3.10, databricks-sdk 0.20, seen on a one-time job
+  run): notebooks `%pip install` the SDK they need, pinned to `uv.lock` (`tests/test_subscriber_notebook.py`). The
+  subscriber notebook needs Python 3.11+ (its client generator does): environment version 2 or later, 4 recommended.
 - **`--e2e` is the acceptance test** (26 live checks, local or as the subscriber bundle's `e2e` job). Add a check there for
   every new guarantee, in both languages (`tests/test_subscriber_examples.py` fails if their lists differ), and update
-  docs/subscriptions.md's table by hand. Checks read what the app is granted from
-  `/connection` (a source it isn't granted, the fields its rule may use), so they pass under any grant or template.
-  Plans beyond one SP: docs/SCALABILITY.md.
+  the e2e table in the Python example's README by hand. Checks take their fixtures from the app's settings (`e2e.forbidden_credential`,
+  `e2e.taken_topic`, `e2e.forbidden_table`, `e2e.own_topic`); an absent setting prints SKIP, never silence. Plans beyond
+  one SP: the scalability notes (local). The isolation harness (`examples/benchmarks/isolation.py`) is the scale version: 40 apps
+  × 40 rules over a table with a failure injected while the healthy apps are measured. **The harness deletes only the
+  Event Hubs it created** (`perf-*`, `own_hubs`): an earlier teardown deleted every topic in its provision record,
+  which then included the dev demo's two subscriber hubs (dev, 2026-11-29; Terraform recreated them). Anything that
+  deletes must check it created the thing first. While a hub is gone, its app's Receiver role assignment (scoped to the
+  hub) is dead too: the app's reads fail with librdkafka `_TRANSPORT ... Failed to get metadata`, not
+  `TOPIC_AUTHORIZATION_FAILED`, so e2e check 6 fails with a transport error. Recreating the hub and the assignment fixed
+  it (26/26 again).
 - **Serverless JAR tasks need environment_version 4+** (`java_dependencies`). Binding a job's `run_as` to an SP needs
   the deployer to have **Service Principal: User** on it, so the app's job is its own bundle (`examples/subscribers/java`):
   in the platform bundle it made every `make demo` fail for deployers without that role.
@@ -420,13 +499,34 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
 
 ## Operating the demo
 
-- **Targets:** `make up` (Azure + `make uc`), `make demo dev` (deploy + start all pipelines and both feeds),
-  `make clear-data dev`, `make stop dev` (stops compute billing). Deploy starts new or changed continuous pipelines;
-  `demo` starts the rest.
+- **Targets (TARGET=dev is the default):** `make up` (Azure + `make uc`), `make demo` (`make deploy` plus every demo
+  pipeline and both feeds), `make clear-data`, `make stop` (stops compute billing). Elsewhere: `make preflight`,
+  `make setup` (first time), `make deploy`, `make stop` with `TARGET=<name>` (README.md). Deploy starts new or changed
+  continuous pipelines; `run` starts the rest.
+- **The registry is a bundle resource** (`resources/registry/lakebase.yml`: a `postgres_projects` project with
+  `prevent_destroy`; its default database `databricks_postgres` is the registry, so no `postgres_databases` resource and
+  no owner role to look up; the App's postgres resource references `${resources.postgres_projects.registry_project.project_id}`,
+  so the App is created after the project). The schema, roles, and grants come from the `registry_init` job (`infra/registry.py`, every
+  value on argv; `--target <t>` locally reads them via `databricks bundle validate -o json`). `make setup` deploys
+  twice on a fresh workspace (bluebird's pattern: the second pass settles what the first created). Lessons from the
+  first fresh deploy (dev, 2026-11-29): anything that names the project references the project **resource**
+  (`${resources.postgres_projects.registry_project.project_id}`), or it is created before the project exists; a serverless python task
+  `exec()`s its script without `__file__`, so the job passes `--root=${workspace.file_path}`; a plain CLI command in
+  the Makefile needs `-t $(TARGET)` (`DBXT`) to address the target's workspace, or it hits the default profile's.
+- **A Unity Catalog pipeline must name a target schema, even one that creates no tables.** The Pipelines API accepts a
+  spec with a catalog and no schema (a dry run passes), but the update fails at Unity Catalog initialization: "Target
+  schema must be set when targeting catalogs using Default Storage in a pipeline or when using Direct Publishing Mode"
+  (a schema-less probe hub on dev, 2026-11-30). An existing pipeline can't unset its schema either ("Cannot unset
+  'schema' field once it's defined ... create a new pipeline"). So the hub names an **existing** schema, the source's
+  by default (`hub_schema`, default `${var.schema}`; a table source sets it to the table's schema), and creates nothing in
+  it: the deployer needs no Unity Catalog grant beyond reading the source (`USE CATALOG`, `USE SCHEMA`, `SELECT`). The
+  bundle creates no schema (the earlier `schemas.hub` was unbound from the dev and rehearsal deployments, not dropped).
+  Verified with the catalog owner's identity; a least-privilege run (an identity holding only those grants) needs
+  `run_as` a service principal, which needs the deployer to hold Service Principal: User on it.
 - **`make up`** builds or rebuilds Azure (Terraform plan → you confirm → apply) and then runs `make uc`. After a sandbox
-  wipe, rerun `make up`, then `make demo dev`. The Makefile reads the workspace URL, `catalog`, and
-  `eh_namespace` from Terraform outputs (`DATABRICKS_HOST`, `BUNDLE_VAR_*`) and authenticates with the Azure CLI, so a new
-  workspace needs no login or config edits. `uc.sh` clears the local bundle cache when it recreates the catalog.
+  wipe, rerun `make up`, then `make demo`. The Makefile reads the workspace URL, `catalog`, and `eh_namespace` from
+  Terraform outputs (`DATABRICKS_HOST`, `BUNDLE_VAR_*`) for the dev target only and authenticates with the Azure CLI, so
+  a new workspace needs no login or config edits. `uc.sh` clears the local bundle cache when it recreates the catalog.
 - **`make clear-data <env>`** empties the Delta tables (full refresh of the lakehouse mirror) without touching RTM
   pipelines. Use it after downtime so backlog catch-up doesn't skew the dashboard.
 - **Don't restart RTM pipelines between tests.** A restart replays from the checkpoint and skews latency. Change load,
@@ -434,7 +534,7 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
 - Spark's Kafka source **resumes from its checkpoint, not the consumer group**. `kafka_starting_offsets`
   only applies to a new checkpoint. A full refresh (`databricks bundle run --full-refresh-all`) starts at the live
   edge, for demos only. Production must resume from the checkpoint so no HL7 message is skipped.
-- **Dashboard** (`resources/dashboards/hl7_latency.yml` → `src/dashboards/hl7_latency.lvdash.json`): queries use
+- **Dashboard** (`resources/demo/hl7_latency.yml` → `src/dashboards/hl7_latency.lvdash.json`): queries use
   unqualified table names, and the bundle sets `dataset_catalog` / `dataset_schema`. The warehouse is a
   `lookup` by name per target. `tests/test_dashboard.py` enforces portability and that every table it reads is
   produced.
@@ -471,35 +571,13 @@ docs/                 integration.md + api/openapi.json (the contract), latency,
 - Tests run with `TZ=UTC` and `spark.sql.session.timeZone=UTC` (collected timestamps convert to the
   process zone).
 
-## Live Power BI dashboard (see docs/powerbi.md)
-
-- **DirectQuery on small views, never imports.** `src/dashboards/powerbi/views.sql` holds pre-aggregated views over a short
-  window in `<catalog>.powerbi`, and each visual runs one query per refresh. `tests/test_powerbi.py` keeps the views
-  reading only produced tables and monitor views, and the model and report consistent with them. `make powerbi` checks the
-  declared columns against Unity Catalog.
-- **The model and report are generated, not built in Desktop.** `definition.py` renders TMDL (model) and PBIR (report),
-  deployed through the Fabric REST API (create, then `updateDefinition` in place). Host, warehouse, catalog, and model ID
-  are filled in at deploy time.
-- **Learn PBIR encodings from what Power BI saves, not from the schema.** The schema accepted a hand-written
-  change-detection `pageRefresh` that the service ignored. Power BI saves a fixed refresh as `refreshType 'APR'`,
-  `duration 'PT5S'`. To find a setting's encoding, set it in the UI, `getDefinition`, and copy that.
-- **Live refresh needs our own capacity, and its admin minimum lowered by hand.** A new capacity caps automatic page
-  refresh at 5 minutes, and only the Admin portal sets it (no Power BI REST or ARM setting). Shared capacity's floor is 30 minutes.
-- **Cross-tenant auth is Databricks OAuth M2M.** That's a Databricks-managed SP's client ID and secret, entered as
-  "Databricks Client Credentials". Entra SSO doesn't cross tenants. The SP needs the `databricks-sql-access` entitlement,
-  or every call fails before any grant is checked. It gets SELECT on `<catalog>.powerbi` only, and views over the
-  Lakebase-registered catalog work through that grant alone.
-- **Each open report polls on its own** (~70 queries a minute per viewer at 5 s), so the warehouse stays up while anyone
-  watches. Measure before raising viewers or lowering the interval.
-
 ## Workflow
 
 - **Branches:** one per phase/unit of work, PR'd with summary / rationale / testing / "not verified".
   Stack PRs when the base isn't merged yet. Never commit to `main` directly.
 - **TDD for library code:** write specs first (RED), then implement (GREEN).
-- **Before pushing:** `make test`, `make lint`, `databricks bundle validate -t dev`. For pipeline changes,
-  deploy to dev and verify against live data (row counts, quarantine reasons, event-log errors, latency),
-  then `make stop dev`.
+- **Before pushing:** `make test`, `make lint`, `make validate`. For pipeline changes, deploy to dev and verify
+  against live data (row counts, quarantine reasons, event-log errors, latency), then `make stop`.
 - **Infra:** `make up` shows the Terraform plan and applies exactly that plan only after you confirm.
   Never auto-approve. Azure sandbox policy requires an `owner` tag (`var.owner`).
 - **Confirm before** creating paid or outward-facing resources (namespaces, tiers, new clusters), destroying

@@ -50,7 +50,7 @@ variable "tags" {
 
 # Event Hubs
 variable "processing_units" {
-  description = "Event Hubs Premium processing units. 1 PU ran at ~83% CPU under the demo load; 4 PU halves the namespace-wide stalls seen at 2 PU. See docs/latency.md."
+  description = "Event Hubs Premium processing units. 1 PU ran at ~83% CPU under the demo load; 4 PU halves the namespace-wide stalls seen at 2 PU. See the latency notes."
   type        = number
   default     = 4
 }

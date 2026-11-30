@@ -1,15 +1,34 @@
 # cp subscriber.properties.example subscriber.properties (gitignored), then fill in. No secrets here: the app signs in
 # with the Databricks CLI profile below (~/.databrickscfg holds the SP's client_id / client_secret).
-# `make registry` writes these for each onboarded app to apps/<app>.properties, so you usually don't need this file.
+# On the platform's dev environment, `make registry` writes these for each example app to apps/<app>.properties.
 
-# The app's service principal profile in ~/.databrickscfg (host, client_id, client_secret).
+# The app's service principal profile in ~/.databrickscfg (host, client_id, client_secret). Self-service: the service
+# principal is a member of the subscribers group (SELECT on the sources, CAN USE on the API's App and its warehouse,
+# the databricks-sql-access entitlement) and holds ACCESS on its own service credential below. Nothing else is set up
+# for it by the platform.
 databricks.profile = sp-my-app
 
 # The Subscription API (a Databricks App): the one way to register subscriptions. The app looks up its URL by name;
 # set api.url instead to point at it directly.
 api.app = hl7-subscriptions-dev
 
-# Everything else (this app's topic, Kafka bootstrap servers, UC credential) comes from GET /api/v1/connection.
+# The app's destination: its own Event Hub (topic) in the platform's namespace, and the Unity Catalog service credential
+# it reads it with (its identity has Event Hubs Data Receiver on that topic; the app holds ACCESS on it). Sent with the
+# first declare, which registers the app; the API keeps them, so both may be left out afterwards (never just one).
+destination.topic = <catalog>.subscribers.my-app
+destination.credential = sub_my_app_eventhubs
+
+# Everything else (the Kafka bootstrap servers, the token scope) comes from GET /api/v1/connection.
 
 # Optional: consumer group (defaults to the profile name).
 # consumer.group = my-app
+
+# Optional: run as yourself rather than a service principal (the default, service_principal). The profile above is then
+# your own, e.g. from `databricks auth login`.
+# identity = user
+
+# Optional, --e2e only: what must be refused to this app. A check whose setting is missing prints a SKIP row.
+# e2e.forbidden_credential = <a service credential this app has no ACCESS on, e.g. the hub's>
+# e2e.forbidden_topic      = <a topic this app may not read, e.g. a silver topic>
+# e2e.taken_topic          = <another app's topic>
+# e2e.forbidden_table      = <a table this app can't SELECT>

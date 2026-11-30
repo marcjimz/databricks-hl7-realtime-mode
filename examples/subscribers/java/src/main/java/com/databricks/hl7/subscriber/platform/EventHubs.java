@@ -21,8 +21,9 @@ import org.apache.kafka.common.security.oauthbearer.OAuthBearerTokenCallback;
 
 /**
  * Reading this app's own Event Hub with no Azure secret. Unity Catalog mints a short-lived Entra token from the app's
- * service credential (sub_&lt;app&gt;_eventhubs; ACCESS for this app's SP only, Data Receiver on this app's hub only),
- * Kafka gets it through the OAUTHBEARER callback, and the consumer follows Microsoft's Event Hubs client guidance.
+ * own service credential (the one it declared as its destination; it holds ACCESS on it, and the credential's identity
+ * has Event Hubs Data Receiver on this app's hub only), Kafka gets it through the OAUTHBEARER callback, and the consumer
+ * follows Microsoft's Event Hubs client guidance.
  */
 public final class EventHubs {
     private EventHubs() { }
@@ -56,8 +57,8 @@ public final class EventHubs {
     }
 
     /**
-     * One token from Unity Catalog for `scope`; PERMISSION_DENIED unless this identity has ACCESS on `credential`. Both
-     * come from the Subscription API (getConnection).
+     * One token from Unity Catalog for `scope`: PERMISSION_DENIED unless this identity has ACCESS on `credential`. The
+     * credential is the app's own (its destination); the scope comes from the Subscription API (getConnection).
      */
     public static Token mint(WorkspaceClient workspace, String credential, String scope) {
         var c = workspace.credentials().generateTemporaryServiceCredential(new GenerateTemporaryServiceCredentialRequest()
@@ -66,9 +67,18 @@ public final class EventHubs {
         return new Token(c.getAzureAad().getAadToken(), Instant.ofEpochMilli(c.getExpirationTime()));
     }
 
-    /** Use tokens for `credential` in every Kafka client this process creates. */
-    public static void useCredential(WorkspaceClient workspace, String credential, String scope) {
-        Handler.tokens = new Tokens(() -> mint(workspace, credential, scope), Clock.systemUTC());
+    /**
+     * Use tokens minted from `credential` in every Kafka client this process creates, minted again REFRESH_MARGIN
+     * before they expire. Returned, so the first can be fetched before any Kafka client exists.
+     */
+    public static Tokens useCredential(WorkspaceClient workspace, String credential, String scope) {
+        return use(() -> mint(workspace, credential, scope));
+    }
+
+    static Tokens use(Supplier<Token> fetch) {
+        var tokens = new Tokens(fetch, Clock.systemUTC());
+        Handler.tokens = tokens;
+        return tokens;
     }
 
     /** Kafka consumer settings: Entra OAUTHBEARER (no keys) plus Microsoft's Event Hubs client guidance. */

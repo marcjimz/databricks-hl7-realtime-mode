@@ -31,6 +31,7 @@ from dataclasses import dataclass
 
 from pg8000.exceptions import InterfaceError
 
+from hl7rt import subscriptions
 from hl7rt.subscriptions import SOURCES, Rule
 from subscription_api.db import TOKEN_SECONDS, connect
 
@@ -39,8 +40,10 @@ LOCK_POLL_S = 2.0
 
 
 def lane_of(tier: str, sources: list[str]) -> str:
-    """A pipeline's lane: its tier when it runs every source, else '<tier>:<its sources>' (the per-source option)."""
-    return tier if set(sources) == set(SOURCES) else f"{tier}:{','.join(sorted(sources))}"
+    """A pipeline's lane: its tier when it runs every source (every configured table, else every silver topic), else
+    '<tier>:<its sources>' (the per-source option)."""
+    every = subscriptions.TABLES or set(subscriptions.SILVER)
+    return tier if set(sources) == every else f"{tier}:{','.join(sorted(sources))}"
 
 
 class HubAlreadyRunning(RuntimeError):
@@ -109,8 +112,9 @@ class Pool:
 
 @dataclass(frozen=True)
 class Row:
-    """One subscription as this hub runs it: its current revision as a Rule (topic: its app's own; granted: its
-    template's columns, or the app's grant), whose rule it is, and whether it's enabled."""
+    """One subscription as this hub runs it: its current revision as a Rule (topic: its app's own; granted: unset, the
+    registry keeps no per-app grant, so the hub holds it to its source's columns), whose rule it is, and whether it's
+    enabled."""
 
     rule: Rule
     owner: str
@@ -118,14 +122,12 @@ class Row:
     generation: int
 
 
-# A subscription that names a data template is held to the template's columns (none, if the template was removed).
 _COLS = (
     "s.subscription_id::text, s.name, s.revision, s.enabled, s.source, s.where_sql, s.fields, a.destination_topic, "
-    "CASE WHEN s.template IS NULL THEN a.allowed_fields ELSE coalesce(t.fields, '{}') END, s.generation, s.owner"
+    "s.generation, s.owner"
 )
 _FROM = (
     "FROM subscription_registry.subscriptions s JOIN subscription_registry.apps a ON a.app_role = s.owner "
-    "LEFT JOIN subscription_registry.templates t ON t.app_role = s.owner AND t.name = s.template "
     "WHERE s.tier = :tier AND subscription_registry.runs_on(a.hub, s.tier) = :hub "
     "AND s.source = ANY(CAST(:sources AS text[]))"
 )
@@ -133,8 +135,8 @@ _SIGNATURE = "SELECT coalesce(max(s.generation), 0), coalesce(sum(s.generation),
 
 
 def _row(r) -> Row:
-    sid, name, revision, enabled, source, where, fields, topic, granted, generation, owner = r
-    rule = Rule(sid, name, revision, source, where, list(fields), topic, frozenset(granted))
+    sid, name, revision, enabled, source, where, fields, topic, generation, owner = r
+    rule = Rule(sid, name, revision, source, where, list(fields), topic)
     return Row(rule, owner, enabled, generation)
 
 
@@ -215,7 +217,7 @@ class Registry:
                 delta = self.pool.run(f"SELECT {_COLS} {_FROM} AND s.generation > :g", **self._args,
                                       g=self._generation - LOOKBACK)  # fmt: skip
                 rows.update({r[0]: r for r in delta})
-                if sum(r[9] for r in rows.values()) != signature[1] or len(rows) != signature[2]:
+                if sum(r[8] for r in rows.values()) != signature[1] or len(rows) != signature[2]:
                     rows = None  # committed out of order, moved, or deleted: read everything
             if rows is None:
                 rows = {r[0]: r for r in self.pool.run(f"SELECT {_COLS} {_FROM}", **self._args)}
@@ -255,7 +257,7 @@ class Registry:
             h=self.hub, s=[r.subscription_id for r, _ in new], r=[r.revision for r, _ in new],
             o=[o for _, o in new], n=[r.name for r, _ in new], src=[r.source for r, _ in new],
             w=[r.where for r, _ in new], f=[",".join(r.fields) for r, _ in new], t=[r.topic for r, _ in new],
-            g=[",".join(sorted(r.granted)) for r, _ in new],
+            g=[",".join(sorted(subscriptions.granted(r))) for r, _ in new],
         )  # fmt: skip
         self._captured |= {(r.subscription_id, r.revision) for r, _ in new}
 
@@ -337,7 +339,7 @@ class Registry:
 
     def progress(self, source: str, batch_id: int, rules: int, ms: dict[str, int], rows: int = 0, delivered: int = 0,
                  parked: int = 0, age_ms: int | None = None, spark_ms: dict | None = None):  # fmt: skip
-        """Where this batch's time went (subscription_registry.hub_progress), for docs/SCALABILITY.md. A new checkpoint
+        """Where this batch's time went (subscription_registry.hub_progress), for the benchmark notes. A new checkpoint
         numbers batches from 0 again, so a restarted hub's batches replace older rows."""
         phases = ("refresh", "collect", "match", "bind", "deliver", "status")
         self.pool.run(

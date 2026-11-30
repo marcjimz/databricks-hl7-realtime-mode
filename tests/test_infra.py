@@ -107,21 +107,33 @@ def test_uc_gives_each_team_hub_a_credential_only_its_service_principal_may_use(
     assert '\\"add\\":[\\"ACCESS\\"]' in loop and '\\"principal\\":\\"$sp\\"' in loop
 
 
-# The live Power BI dashboard's Fabric capacity (infra/fabric): its own tenant and subscription, so nothing is fixed.
-FABRIC = ROOT / "infra/fabric"
+def test_uc_gives_each_example_app_access_on_its_own_credential():
+    """Self-service: an app mints its own Event Hubs token from its own credential, so its service principal (and no
+    one else: not the Subscription API) holds ACCESS on it."""
+    loop = UC.split("output -json subscriber_apps")[1].split("output -json subscriber_hubs")[0]
+    assert 'name="sub_${app//-/_}_eventhubs"' in loop and 'credential "$name" SERVICE "$connector" "$principal"' in loop
+    assert '\\"add\\":[\\"ACCESS\\"]' in loop and '\\"principal\\":\\"$sp\\"' in loop, "to the app's SP"
+    assert "api" not in loop.lower().replace("api_", ""), "never to the API's identity"
 
 
-def test_fabric_stack_is_tagged_and_hardcodes_no_tenant_or_subscription():
-    tf = "".join(p.read_text() for p in FABRIC.glob("*.tf"))
-    assert "owner = var.owner" in tf, "sandbox policy requires an owner tag"
-    assert "RemoveAfter = var.remove_after" in tf and "YYYY-MM-DD" in tf, "the subscription deletes untagged resources"
-    assert "var.subscription_id" in tf and "var.tenant_id" in tf
-    assert not re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", tf), "no hardcoded IDs"
-    assert "role_assignment" not in tf, "a capacity names its admins; no role assignments needed"
+# The registry bootstrap (infra/registry.py) grants nothing per app and holds no per-app state.
+REGISTRY = (ROOT / "infra/registry.py").read_text()
 
 
-def test_makefile_and_powerbi_script_read_existing_fabric_outputs():
-    outputs = set(re.findall(r'^output "(\w+)"', (FABRIC / "outputs.tf").read_text(), re.M))
-    used = set(re.findall(r"\$\(FAB\) output -raw (\w+)", (ROOT / "Makefile").read_text()))
-    used |= set(re.findall(r'tf_output\("fabric", "(\w+)"\)', (ROOT / "infra/powerbi.py").read_text()))
-    assert used and used <= outputs, f"reads missing outputs: {used - outputs}"
+def test_registry_prints_the_admin_grants_and_runs_none_of_them():
+    """The group's SELECT and CAN USE, the entitlement, and the hub identity's ACCESS are an admin's, printed once as
+    copy-paste (SQL and CLI); the bootstrap itself never grants ACCESS on a credential or SELECT on a table."""
+    assert "def admin_grants(" in REGISTRY and "databricks grants update credential" in REGISTRY
+    assert "databricks permissions update warehouses" in REGISTRY and "databricks-sql-access" in REGISTRY.lower()
+    body = REGISTRY.split("def admin_grants(")[1].split("\ndef ")[0]
+    assert "sql(w," not in body and "statement_execution" not in body, "printed, never run"
+    assert "GRANT SELECT ON TABLE" not in REGISTRY.replace(body, ""), "SELECT is only ever printed"
+    assert "apps.update_permissions" not in REGISTRY and "AppPermissionLevel" not in REGISTRY, (
+        "the bundle grants the App"
+    )
+
+
+def test_registry_help_matches_what_make_registry_does():
+    make = (ROOT / "Makefile").read_text()
+    assert "make registry" in make and "onboard" not in make, "apps register themselves"
+    assert "admin GRANTs" in make

@@ -1,9 +1,11 @@
-"""Subscription rules as the hub runs them: every app's SQL rule over a micro-batch of one silver topic.
+"""Subscription rules as the hub runs them: every app's SQL rule over a micro-batch of one source, a silver topic or a
+Delta table the hub was given instead (hl7.subscriptions.tables: add_table_source, table_records).
 
-A rule is Databricks SQL (`SELECT <fields> FROM <source> WHERE <condition>`), compiled by Databricks against the app's
-own views when it was registered (src/subscription_api). The hub evaluates each stored condition per record, so the
-same SQL in the SQL editor selects the same records. Before it does, it re-checks each condition
-(subscription_api.rules.check_condition): one filter, no functions that reach outside the record, granted columns only.
+A rule is Databricks SQL (`SELECT <fields> FROM <source> WHERE <condition>`), compiled by Databricks as the app, against
+the real table, when it was registered (src/subscription_api): what an app may read is Unity Catalog's call. The hub
+evaluates each stored condition per record, so the same SQL in the SQL editor selects the same records. Before it does,
+it re-checks each condition (subscription_api.rules.check_condition): one filter, no functions that reach outside the
+record, the source's columns only.
 
 The hub engine (hl7rt.engine) matches simple rules (an OR of AND groups of column-literal comparisons: _groups) on the
 driver (hl7rt.matching) and the rest as Spark expressions, a chunk of rules per expression (matches_sql), in the same
@@ -23,21 +25,67 @@ from pyspark.sql import functions as F
 from pyspark.sql.types import StructType
 
 from hl7rt import silver
-from subscription_api.rules import RuleError, check_condition, disjuncts, identifier, literal
+from subscription_api.rules import RuleError, check_condition, disjuncts, identifier, literal, source_tables
 
-SOURCES: dict[str, StructType] = {
+SILVER: dict[str, StructType] = {
     "silver_encounters": silver.ENCOUNTER_SCHEMA,
     "silver_observations": silver.OBSERVATION_SCHEMA,
     "silver_orders": silver.ORDER_SCHEMA,
     "silver_diagnoses": silver.DIAGNOSIS_SCHEMA,
     "silver_documents": silver.DOCUMENT_SCHEMA,
-}
+}  # the built-in sources: the silver entity topics
+# Every source the hub knows: silver's, and the Delta tables it was given (add_table_source, at startup). Changed in
+# place, never rebound: modules that imported it see the same dict.
+SOURCES: dict[str, StructType] = dict(SILVER)
+TABLES: set[str] = set()  # the sources read from a Delta table: their rows already have their columns
 CHUNK = 200  # rules per projection
+
+
+def table_sources(spec: str) -> dict[str, str]:
+    """hl7.subscriptions.tables as source name -> table, named as the API names HL7_SOURCE_TABLES
+    (subscription_api.rules.source_tables), so the hub reads what the API lets rules name. ValueError if malformed."""
+    return source_tables(spec)
+
+
+def add_table_source(name: str, schema: StructType):
+    """A Delta table as the source `name`, with its table's schema (the hub, at startup): its rows are read as they are
+    (table_records gives them their coordinates). It replaces a silver source of the same name."""
+    SOURCES[name] = schema
+    TABLES.add(name)
+    _GROUPS_OF.clear()  # a rule's groups depend on its source's column types (kinds)
+
+
+def reset_sources():
+    """Only the built-in silver sources again (tests)."""
+    SOURCES.clear()
+    SOURCES.update(SILVER)
+    TABLES.clear()
+    _GROUPS_OF.clear()
+
+
+def table_read_options(max_files) -> dict[str, str]:
+    """The hub's read of a table source: a new checkpoint starts at the table's latest version (its history isn't
+    replayed), commits that change or delete rows (retention deletes, OPTIMIZE) are skipped rather than failing the
+    stream (so a corrected row isn't notified again), and a batch is at most `max_files` new files (it's collected
+    once)."""
+    return {"startingVersion": "latest", "skipChangeCommits": "true", "maxFilesPerTrigger": str(max_files)}
+
+
+def table_records(rows: DataFrame, partition: str, offset: str, ts: str) -> DataFrame:
+    """A table source's rows with the coordinates notifications carry, each a SQL expression over the table's columns
+    or Delta's _metadata (hl7.subscriptions.table_partition, table_offset, table_ts): an int partition, a stable 64-bit
+    offset unique within it (notification IDs and bindings are built from the pair), and the source timestamp."""
+    return rows.select(
+        "*", F.expr(partition).cast("int").alias("_partition"), F.expr(offset).cast("long").alias("_offset"),
+        F.expr(ts).cast("timestamp").alias("_source_ts"),
+    )  # fmt: skip
 
 
 @dataclass(frozen=True)
 class Rule:
-    """One enabled subscription revision, as the hub runs it."""
+    """One enabled subscription revision, as the hub runs it. `granted`: the columns it may read and select; None (the
+    registry keeps no per-app grant: Unity Catalog decided when the API compiled it as the app) means its source's
+    columns, which `runnable` fills in."""
 
     subscription_id: str
     name: str
@@ -46,44 +94,57 @@ class Rule:
     where: str | None
     fields: list[str]
     topic: str
-    granted: frozenset[str]
+    granted: frozenset[str] | None = None
+
+
+def granted(r: Rule) -> frozenset[str]:
+    """The columns a rule is held to: its own grant, else every column of its source (none for an unknown source)."""
+    if r.granted is not None:
+        return r.granted
+    schema = SOURCES.get(r.source)
+    return frozenset(f.name for f in schema) if schema is not None else frozenset()
 
 
 _CHECKED: dict[tuple, tuple[str | None, str | None]] = {}  # rule definition + grant -> (error, canonical WHERE)
 
 
-def _check(r: Rule) -> tuple[str | None, str | None]:
+def _check(r: Rule, held_to: frozenset[str]) -> tuple[str | None, str | None]:
     """The hub's own check of one rule, cached by revision (a rule set changes a rule at a time): (error, the WHERE
     regenerated from its parsed tree, which is what the hub evaluates)."""
-    key = (r.subscription_id, r.revision, r.where, tuple(r.fields), r.granted)
+    key = (r.subscription_id, r.revision, r.where, tuple(r.fields), held_to)
     if key not in _CHECKED:
         if len(_CHECKED) > 20_000:  # bounded: old revisions drop out
             _CHECKED.clear()
         try:
-            if not set(r.fields) <= r.granted:
-                raise RuleError("FIELDS_DENIED", f"{sorted(set(r.fields) - r.granted)} not granted to this app")
-            _CHECKED[key] = (None, check_condition(r.where, set(r.granted)))
+            if not set(r.fields) <= held_to:
+                raise RuleError("FIELDS_DENIED", f"{sorted(set(r.fields) - held_to)} not granted to this app")
+            _CHECKED[key] = (None, check_condition(r.where, set(held_to)))
         except RuleError as e:
             _CHECKED[key] = (str(e), None)
     return _CHECKED[key]
 
 
 def runnable(rules: list[Rule]) -> tuple[list[Rule], dict[str, str]]:
-    """The rules that pass the hub's own check (with their canonical WHERE), and the error for each that doesn't
-    (subscription id -> message)."""
+    """The rules that pass the hub's own check (with their canonical WHERE and the columns they're held to), and the
+    error for each that doesn't (subscription id -> message)."""
     good, failed = [], {}
     for r in rules:
-        error, where = _check(r)
+        held_to = granted(r)
+        error, where = _check(r, held_to)
         if error:
             failed[r.subscription_id] = error
         else:
-            good.append(replace(r, where=where))
+            good.append(replace(r, where=where, granted=held_to))
     return good, failed
 
 
-def events(topic_records: DataFrame, source: str) -> DataFrame:
-    """A micro-batch of `source`'s topic as records, with the coordinates notifications carry."""
-    return topic_records.select(
+def events(batch: DataFrame, source: str) -> DataFrame:
+    """A micro-batch of `source` as records, with the coordinates notifications carry: a topic's records parsed from
+    their JSON value (Kafka partition, offset, and broker timestamp), or a table's rows as they are (table_records)."""
+    if source in TABLES:  # no JSON to parse: the table's columns, as registered
+        columns = [F.col(identifier(f.name)) for f in SOURCES[source]]
+        return batch.select(*columns, "_partition", "_offset", "_source_ts")
+    return batch.select(
         F.from_json(F.col("value").cast("string"), SOURCES[source]).alias("e"),
         F.col("partition").alias("_partition"), F.col("offset").alias("_offset"),
         F.col("timestamp").alias("_source_ts"),
@@ -211,13 +272,36 @@ def notifications(records: DataFrame, source: str, rules: "list[Rule] | Compiled
     return _envelope(matched, source)
 
 
-def failing(records: DataFrame, rules: list[Rule]) -> dict[str, str]:
+def failing(records: DataFrame, rules: list[Rule], suspects: list[Rule] = ()) -> dict[str, str]:
     """After a batch failed: which rules fail on this batch's records, with Spark's error (subscription id -> message).
-    Evaluates each rule over every record, so only when a batch failed."""
-    errors = {}
-    for r in rules:
+    The `suspects` (the rules placed since the last good batch: a batch fails when a rule arrives, far more often than
+    when the data changes) are tried first, one job each; if one of them is it, one more job confirms the rest. Else a
+    set of rules is evaluated in one job (a count per condition) and split in two while it raises, until the culprit
+    stands alone: about 2 log2(N) jobs. One job per rule took a batch 39 s with 160 expression rules and held every
+    app's deliveries behind it; bisection alone 13.5 s (dev, 2026-11-29). Only called when a batch failed."""
+    errors: dict[str, str] = {}
+
+    def probe(subset: list[Rule]):
         try:
-            records.select(F.count(F.when(_condition(r), 1))).collect()
-        except Exception as e:  # noqa: BLE001 - Spark's error is the answer
-            errors[r.subscription_id] = str(e).strip().splitlines()[0][:1000]
+            records.select(*[F.count(F.when(_condition(r), 1)).alias(f"c{i}") for i, r in enumerate(subset)]).collect()
+        except Exception as e:  # noqa: BLE001 - Spark's error is the answer, once we know whose it is
+            if len(subset) == 1:
+                errors[subset[0].subscription_id] = str(e).strip().splitlines()[0][:1000]
+            else:
+                probe(subset[: len(subset) // 2])
+                probe(subset[len(subset) // 2 :])
+
+    for r in suspects:
+        probe([r])
+    rest = [r for r in rules if r.subscription_id not in errors]
+    if rest and (not errors or _raises(records, rest)):
+        probe(rest if errors else list(rules))
     return errors
+
+
+def _raises(records: DataFrame, rules: list[Rule]) -> bool:
+    try:
+        records.select(*[F.count(F.when(_condition(r), 1)).alias(f"c{i}") for i, r in enumerate(rules)]).collect()
+        return False
+    except Exception:  # noqa: BLE001 - that's the question
+        return True

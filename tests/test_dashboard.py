@@ -42,7 +42,8 @@ def test_dashboard_uses_unqualified_tables_and_bundle_sets_catalog_schema(name):
     for ds, sql in _datasets(name).items():
         assert "hl7_rtm_demo" not in sql and "hl7_realtime." not in sql, f"{ds}: hardcoded catalog"
         assert "subscription_monitor." not in sql and "subscription_registry" not in sql, f"{ds}: qualified registry"
-    spec = yaml.safe_load((ROOT / f"resources/dashboards/{name}.yml").read_text())["resources"]["dashboards"][name]
+    doc = yaml.safe_load((ROOT / f"resources/demo/{name}.yml").read_text())
+    spec = doc["targets"]["dev"]["resources"]["dashboards"][name]
     assert (spec["dataset_catalog"], spec["dataset_schema"]) == DASHBOARDS[name]
     assert spec["warehouse_id"] == "${var.warehouse_id}"
 
@@ -69,7 +70,12 @@ def test_widget_fields_exist_in_their_dataset(name):
                     assert re.search(rf"\b{col}\b", sql), f"{item['widget']['name']}: {col} not in dataset"
 
 
-def test_the_registry_catalog_is_the_one_make_registry_registers():
+def test_the_registry_catalog_is_the_one_the_bundle_registers():
     variables = yaml.safe_load((ROOT / "databricks.yml").read_text())["variables"]
     assert variables["registry_catalog"]["default"] == "${var.catalog}_registry"
-    assert "_registry" in (ROOT / "infra/registry.py").read_text()
+    doc = yaml.safe_load((ROOT / "resources/demo/registry_catalog.yml").read_text())
+    (catalog,) = doc["targets"]["dev"]["resources"]["postgres_catalogs"].values()
+    assert (
+        catalog["catalog_id"] == "${var.registry_catalog}"
+        and catalog["postgres_database"] == "${var.registry_database}"
+    )
