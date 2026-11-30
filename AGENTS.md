@@ -415,7 +415,10 @@ docs/                 integration.md + api/openapi.json (the contract), isolatio
   × 40 rules over a table with a failure injected while the healthy apps are measured. **The harness deletes only the
   Event Hubs it created** (`perf-*`, `own_hubs`): an earlier teardown deleted every topic in its provision record,
   which then included the dev demo's two subscriber hubs (dev, 2026-11-29; Terraform recreated them). Anything that
-  deletes must check it created the thing first.
+  deletes must check it created the thing first. While a hub is gone, its app's Receiver role assignment (scoped to the
+  hub) is dead too: the app's reads fail with librdkafka `_TRANSPORT ... Failed to get metadata`, not
+  `TOPIC_AUTHORIZATION_FAILED`, so e2e check 6 fails with a transport error. Recreating the hub and the assignment fixed
+  it (26/26 again).
 - **Serverless JAR tasks need environment_version 4+** (`java_dependencies`). Binding a job's `run_as` to an SP needs
   the deployer to have **Service Principal: User** on it, so the app's job is its own bundle (`examples/subscribers/java`):
   in the platform bundle it made every `make demo` fail for deployers without that role.
