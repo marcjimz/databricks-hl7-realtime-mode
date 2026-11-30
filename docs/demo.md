@@ -35,6 +35,11 @@ make clear-data  # empty the Delta tables and refill from live data (RTM keeps r
 Terraform's `subscriber_apps`, so `uv run python examples/subscribers/python/subscriber.py --e2e` (or the Java jar) runs
 the 26 checks against the sandbox.
 
+The sandbox has no `hl7-subscribers` account group, so each example service principal gets the group's grants directly,
+once, by hand: the `databricks-sql-access` entitlement (Settings > Identity and access), `USE CATALOG` on the catalog,
+and `USE SCHEMA` + `SELECT` on the silver schema. (`CAN USE` on the warehouse and the App come with `users`.) Without
+them its rules fail to compile (`CALLER_CANNOT_COMPILE`) and the e2e fails checks 9, 11, and 12.
+
 Prerequisites: an Azure subscription and a Databricks workspace region with serverless, Lakebase, and Databricks Apps;
 `terraform`, `az`, `databricks`, `uv` (Python 3.12), and for the Java example Java 17 + Maven. Copy
 `infra/azure/terraform.tfvars.example` to `terraform.tfvars` (gitignored): that file is the sandbox.

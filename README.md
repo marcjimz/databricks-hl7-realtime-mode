@@ -41,6 +41,8 @@ Every name in parentheses is a bundle variable: set it per target in `databricks
 - `make preflight` checks all of the above, read-only
 - `make deploy` prints the `GRANT` statements for the group, ready to paste into a SQL editor
 - The bundle grants the group `CAN USE` on the App, and lets every workspace user open the App's guide (`app_viewers`)
+  - opening the App is not subscribing: every rule compiles with the caller's own grants, so a caller outside the group
+    gets Databricks' refusal (`CALLER_CANNOT_COMPILE` without the entitlement, `INSUFFICIENT_PERMISSIONS` without `SELECT`)
 
 ## Configure
 
@@ -58,6 +60,16 @@ Copy the `example` target in [`databricks.yml`](databricks.yml), name it, fill i
 | `warehouse` | serverless SQL warehouse, by name |
 | `registry_project`, `subscription_api_app`, `hub_schema` | names; unique per target |
 | `subscriber_group` | `hl7-subscribers`, or yours |
+
+### Table source
+
+Two SQL expressions over the table's columns, evaluated by the hub for each new row (`make preflight` suggests both):
+- `subscription_table_offset`: a 64-bit integer unique per row, e.g. `xxhash64(msg_id)`
+  - the row's offset, and what its notification ID is built from: a row the table replays gets the same ID
+- `subscription_table_ts`: a timestamp, when the row entered the table, e.g. `_ingested_at`
+  - the notification's `source_ts`, and the start of every delivery-latency measurement
+- `subscription_table_partition` (an integer, default `0`) and `subscription_table_max_files` (new files per micro-batch,
+  default `100`) rarely change
 
 ## Deploy
 
