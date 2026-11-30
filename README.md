@@ -32,10 +32,11 @@ Databricks (serverless compute, Lakebase, and Databricks Apps enabled)
   - the `databricks-sql-access` entitlement
 - The deployer
   - `USE CATALOG` and `CREATE SCHEMA` on the catalog
+    - the bundle creates the hub pipelines' schema, `<catalog>.<hub_schema>`: a pipeline needs one; the hub writes no tables to it
   - `SELECT` on the source
   - `ACCESS` on the hub's credential
   - `CAN MANAGE` on the warehouse
-  - may create a Lakebase project and a Databricks App
+  - will create a Lakebase project and a Databricks App, so it needs the right to create both
 
 Every name in parentheses is a bundle variable: set it per target in `databricks.yml`, never in the code.
 - `make preflight` checks all of the above, read-only
