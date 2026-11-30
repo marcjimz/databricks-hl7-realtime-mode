@@ -16,16 +16,14 @@ own Event Hubs topic within seconds. Unity Catalog decides who may subscribe: th
 
 Azure
 - An Event Hubs namespace for subscribers, separate from ingest (`eh_namespace`)
-  - one topic (event hub) per app
+  - one topic (event hub) per app: the hub writes it, the app reads it with its own Azure identity (*Data Receiver* on it)
 - An **access connector** (managed identity) for the hub
   - *Azure Event Hubs Data Sender* on that namespace
-- An access connector per app
-  - *Azure Event Hubs Data Receiver* on the app's topic only
 
 Databricks (serverless compute, Lakebase, and Databricks Apps enabled)
-- **UC service credentials** wrapping those connectors — no keys anywhere
-  - the hub's (`eh_service_credential`): `ACCESS` to the deployer
-  - each app's: `ACCESS` to the app's service principal
+- A **UC service credential** wrapping that connector (`eh_service_credential`): `ACCESS` to the deployer; no keys anywhere
+  - an app whose only identity is a Databricks service principal reads its topic the same way: its own connector with
+    *Data Receiver* on its topic, behind a service credential it holds `ACCESS` on (the examples do this)
 - Group **`hl7-subscribers`** (`subscriber_group`); each app's service principal joins it
   - `SELECT` on the source table, `USE CATALOG`, `USE SCHEMA`
   - `CAN USE` on a serverless SQL warehouse (`warehouse`)

@@ -243,11 +243,14 @@ docs/                 integration.md + api/openapi.json (the contract), isolatio
     this workspace").
   - **Updating the count:** instance counts change through the new update API (`databricks apps create-update`), not
     `PATCH`.
-- **Each app reads only its own hub:** its own access connector with Data Receiver on that hub, behind its own UC
-  service credential, ACCESS granted to its identity only. On dev `subscriber_apps` in Terraform creates the topic,
-  connector, and credential and `make demo` writes the app's `.properties`; a customer's admin does the same by
-  hand. The API never touches credentials: the app mints its own token, the hub sends with one platform Sender
-  credential (`eh_service_credential`; scope its Sender role to the subscriber topics).
+- **Each app reads only its own hub, with its own identity.** The hub writes every app's topic with one platform Sender
+  credential (`eh_service_credential`; scope its Sender role to the subscriber topics), so the platform needs one access
+  connector. How an app reads is Azure's business: *Event Hubs Data Receiver* on its own hub for the identity it runs as
+  (a managed identity or an Entra app). An app whose only identity is a Databricks service principal reads through its
+  own access connector (Data Receiver on its hub) behind a UC service credential with ACCESS for that principal only:
+  the examples do this, and on dev `subscriber_apps` in Terraform creates the topic, connector, and credential and
+  `make demo` writes the app's `.properties`. The API never touches credentials: `destination.credential` is stored and
+  echoed back for such clients (the owner is considering making it optional, 2026-11-30).
 - **One hub per deployment, two tiers** (`resources/hub/subscription_hub.yml`: `subscription_hub`, realtime, and
   `subscription_hub_deferred`, which runs every app's deferred rules). Its name in the registry is `subscription_hub`
   (`edp_shared`; `registry.sql` seeds it, apps register on it); it runs as the deployer (the registry owner, which
